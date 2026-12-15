@@ -1,141 +1,481 @@
 package com.songvideo.app
 
 import android.app.Activity
+import android.app.Dialog
+import android.content.ActivityNotFoundException
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.text.InputFilter
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
-import android.widget.*
+import android.widget.Button
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import java.io.File
+import java.util.Locale
 
 class MainActivity : Activity() {
+
+    private class ColorField(val label: String, val read: (Style) -> Int, val write: (Style, Int) -> Style)
+
+    private val fields = listOf(
+        ColorField("Background", { it.bg }, { s, c -> s.copy(bg = c) }),
+        ColorField("Accent: spectrum, glow, lines", { it.accent }, { s, c -> s.copy(accent = c) }),
+        ColorField("Song title", { it.title }, { s, c -> s.copy(title = c) }),
+        ColorField("Artist and badge", { it.artist }, { s, c -> s.copy(artist = c) }),
+        ColorField("Lyrics: current line", { it.lyricOn }, { s, c -> s.copy(lyricOn = c) }),
+        ColorField("Lyrics: other lines", { it.lyricOff }, { s, c -> s.copy(lyricOff = c) })
+    )
+
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+    private val grey = 0xFF8A8A8A.toInt()
+    private val card = 0xFF0F0F0F.toInt()
+
     private var audioUri: Uri? = null
-    private var cover: Bitmap? = null
+    private var info: SongInfo? = null
     private var presetIdx = 0
-    private var ratioIdx = 1
+    private var style: Style = PRESETS[0].defaults
+    private var rendering = false
+    private var onEdit = false
+    private var previewGen = 0
+    private var savedUri: Uri? = null
 
-    private lateinit var tvAudio: TextView
-    private lateinit var tvCover: TextView
-    private lateinit var preview: ImageView
-    private lateinit var etTitle: EditText
-    private lateinit var etArtist: EditText
-    private lateinit var etLyrics: EditText
-    private lateinit var bar: ProgressBar
-    private lateinit var status: TextView
-    private lateinit var btnCreate: Button
-
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private var preview: ImageView? = null
+    private var bar: ProgressBar? = null
+    private var status: TextView? = null
+    private var btnCreate: Button? = null
+    private var btnOpen: Button? = null
+    private var fontValue: TextView? = null
+    private var presetValue: TextView? = null
+    private var lyricsNote: TextView? = null
+    private val swatchUpdaters = ArrayList<() -> Unit>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
-
-        val scroll = ScrollView(this)
-        scroll.setBackgroundColor(Color.BLACK)
-        scroll.fitsSystemWindows = true
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        col.setPadding(dp(18), dp(18), dp(18), dp(40))
-        scroll.addView(col)
-        setContentView(scroll)
-
-        col.addView(label("Song Video", 26, Color.WHITE, true))
-        col.addView(label("Turn a song into a video. Audio stays untouched.", 13, 0xFF888888.toInt(), false))
-
-        col.addView(button("Choose song") { pick("audio/*", 1) })
-        tvAudio = label("No song selected", 13, 0xFF888888.toInt(), false)
-        col.addView(tvAudio)
-
-        col.addView(button("Choose cover art") { pick("image/*", 2) })
-        tvCover = label("Cover is taken from the song if it has one", 13, 0xFF888888.toInt(), false)
-        col.addView(tvCover)
-        preview = ImageView(this)
-        preview.layoutParams = LinearLayout.LayoutParams(dp(110), dp(110)).apply { topMargin = dp(8) }
-        preview.scaleType = ImageView.ScaleType.CENTER_CROP
-        col.addView(preview)
-
-        etTitle = edit("Title", false)
-        etArtist = edit("Artist", false)
-        etLyrics = edit("Lyrics (plain text, or LRC with [mm:ss.xx] times)", true)
-        col.addView(etTitle); col.addView(etArtist); col.addView(etLyrics)
-
-        val bPreset = button("Preset: ${PRESETS[presetIdx]}") {}
-        bPreset.setOnClickListener {
-            presetIdx = (presetIdx + 1) % PRESETS.size
-            bPreset.text = "Preset: ${PRESETS[presetIdx]}"
-        }
-        val bRatio = button("Ratio: ${RATIOS[ratioIdx].label}") {}
-        bRatio.setOnClickListener {
-            ratioIdx = (ratioIdx + 1) % RATIOS.size
-            bRatio.text = "Ratio: ${RATIOS[ratioIdx].label}"
-        }
-        col.addView(bPreset); col.addView(bRatio)
-
-        btnCreate = button("Create video") { create() }
-        col.addView(btnCreate)
-
-        bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-        bar.max = 100
-        bar.progressTintList = ColorStateList.valueOf(Color.WHITE)
-        bar.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(14) }
-        col.addView(bar)
-        status = label("", 14, Color.WHITE, false)
-        col.addView(status)
+        showHome()
     }
 
-    private fun label(t: String, sp: Int, color: Int, bold: Boolean) = TextView(this).apply {
-        text = t; textSize = sp.toFloat(); setTextColor(color)
-        if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-        setPadding(0, dp(6), 0, dp(2))
+    // ------------------------------------------------------------------ small helpers
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun lp(w: Int, h: Int, top: Int = 0) = LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top) }
+
+    private fun rounded(color: Int, r: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(r).toFloat()
     }
 
-    private fun button(t: String, onClick: () -> Unit) = Button(this).apply {
-        text = t; isAllCaps = false; setTextColor(Color.WHITE)
-        background = GradientDrawable().apply { setColor(0xFF1C1C1C.toInt()); cornerRadius = dp(14).toFloat() }
+    private fun tv(t: String, sp: Int, color: Int, bold: Boolean = false) = TextView(this).apply {
+        text = t
+        textSize = sp.toFloat()
+        setTextColor(color)
+        if (bold) typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private fun btn(t: String, filled: Boolean, onClick: () -> Unit) = Button(this).apply {
+        text = t
+        isAllCaps = false
+        textSize = 16f
+        setTextColor(if (filled) Color.BLACK else Color.WHITE)
+        background = rounded(if (filled) Color.WHITE else 0xFF161616.toInt(), 14)
+        stateListAnimator = null
+        minHeight = dp(52)
         setOnClickListener { onClick() }
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+        layoutParams = lp(MATCH, WRAP, 12)
     }
 
-    private fun edit(hintText: String, multi: Boolean) = EditText(this).apply {
-        hint = hintText
-        setHintTextColor(0xFF666666.toInt()); setTextColor(Color.WHITE)
-        background = GradientDrawable().apply { setColor(0xFF111111.toInt()); cornerRadius = dp(12).toFloat() }
-        setPadding(dp(14), dp(12), dp(14), dp(12))
-        if (multi) {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            minLines = 6; gravity = Gravity.TOP
-        } else inputType = InputType.TYPE_CLASS_TEXT
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) }
+    private fun section(t: String) = tv(t, 12, grey, true).apply {
+        letterSpacing = 0.12f
+        layoutParams = lp(MATCH, WRAP, 22)
     }
 
-    private fun pick(mime: String, code: Int) {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-        i.addCategory(Intent.CATEGORY_OPENABLE)
-        i.type = mime
-        startActivityForResult(i, code)
+    private fun swatchDrawable(c: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(c)
+        setStroke(dp(2), 0x66FFFFFF)
     }
 
     private fun nameOf(uri: Uri): String {
         contentResolver.query(uri, null, null, null, null)?.use {
             if (it.moveToFirst()) {
                 val idx = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0) return it.getString(idx)
+                if (idx >= 0) return it.getString(idx) ?: "file"
             }
         }
         return uri.lastPathSegment ?: "file"
+    }
+
+    private fun fontLabel(st: Style) = when (st.font) {
+        "sans" -> "Sans"
+        "serif" -> "Serif"
+        "mono" -> "Mono"
+        "script" -> "Script"
+        "custom" -> st.fontName.ifBlank { "My font" }
+        else -> "Condensed"
+    }
+
+    // ------------------------------------------------------------------ screens
+
+    private fun showHome() {
+        onEdit = false
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+            fitsSystemWindows = true
+        }
+        col.addView(tv("Song Video", 34, Color.WHITE, true))
+        col.addView(tv("Pick a song. The video is built from its tags.", 14, grey).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+        })
+        col.addView(btn("Choose song", true) { pickSong() }.apply { layoutParams = lp(MATCH, WRAP, 40) })
+        setContentView(col)
+    }
+
+    private fun showEdit() {
+        val inf = info ?: return
+        onEdit = true
+        swatchUpdaters.clear()
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            fitsSystemWindows = true
+            isVerticalScrollBarEnabled = false
+        }
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(14), dp(16), dp(48))
+        }
+        scroll.addView(col)
+
+        col.addView(tv(inf.title, 20, Color.WHITE, true).apply {
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        if (inf.artist.isNotBlank()) col.addView(tv(inf.artist, 14, grey))
+        col.addView(tv("Change song", 13, Color.WHITE).apply {
+            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
+            setPadding(0, dp(8), 0, dp(8))
+            setOnClickListener { if (!rendering) pickSong() }
+        })
+
+        val pw = resources.displayMetrics.widthPixels - dp(32)
+        val pv = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_XY
+            background = rounded(0xFF0A0A0A.toInt(), 10)
+            clipToOutline = true
+            layoutParams = lp(MATCH, pw * 9 / 16, 6)
+        }
+        preview = pv
+        col.addView(pv)
+
+        val ln = tv("", 13, grey).apply { setPadding(0, dp(10), 0, 0) }
+        ln.setOnClickListener { if (!rendering && info?.lyricsRaw.isNullOrBlank()) pickLyrics() }
+        lyricsNote = ln
+        col.addView(ln)
+        updateLyricsNote()
+
+        col.addView(section("COLORS"))
+        for (f in fields) col.addView(colorRow(f))
+
+        col.addView(section("FONT"))
+        col.addView(fontRow())
+
+        if (PRESETS.size > 1) {
+            col.addView(section("PRESET"))
+            col.addView(presetRow())
+        }
+
+        col.addView(tv("Reset to default", 13, grey).apply {
+            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
+            setPadding(0, dp(16), 0, dp(6))
+            setOnClickListener {
+                if (!rendering) {
+                    style = PRESETS[presetIdx].defaults
+                    applyStyleToViews()
+                }
+            }
+        })
+
+        val bc = btn("Create video", true) { create() }.apply { layoutParams = lp(MATCH, WRAP, 18) }
+        btnCreate = bc
+        col.addView(bc)
+
+        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(Color.WHITE)
+            progressBackgroundTintList = ColorStateList.valueOf(0xFF222222.toInt())
+            visibility = View.GONE
+            layoutParams = lp(MATCH, WRAP, 14)
+        }
+        bar = pb
+        col.addView(pb)
+
+        val st = tv("", 14, Color.WHITE).apply { setPadding(0, dp(8), 0, 0) }
+        status = st
+        col.addView(st)
+
+        val bo = btn("Open video", false) { openVideo() }.apply { visibility = View.GONE }
+        btnOpen = bo
+        col.addView(bo)
+
+        setContentView(scroll)
+        refreshPreview()
+    }
+
+    // ------------------------------------------------------------------ setting rows
+
+    private fun rowBase() = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        background = rounded(card, 12)
+        setPadding(dp(14), dp(14), dp(14), dp(14))
+        layoutParams = lp(MATCH, WRAP, 8)
+    }
+
+    private fun labelCell(t: String) = tv(t, 15, Color.WHITE).apply {
+        layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+    }
+
+    private fun colorRow(f: ColorField): View {
+        val row = rowBase()
+        val sw = View(this).apply {
+            background = swatchDrawable(f.read(style))
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        }
+        swatchUpdaters.add { sw.background = swatchDrawable(f.read(style)) }
+        row.addView(labelCell(f.label))
+        row.addView(sw)
+        row.setOnClickListener {
+            if (rendering) return@setOnClickListener
+            pickColor(f.label, f.read(style)) { c ->
+                style = f.write(style, c)
+                sw.background = swatchDrawable(c)
+                refreshPreview()
+            }
+        }
+        return row
+    }
+
+    private fun fontRow(): View {
+        val row = rowBase()
+        val v = tv(fontLabel(style), 14, grey)
+        fontValue = v
+        row.addView(labelCell("Font"))
+        row.addView(v)
+        row.setOnClickListener { if (!rendering) pickFont() }
+        return row
+    }
+
+    private fun presetRow(): View {
+        val row = rowBase()
+        val v = tv(PRESETS[presetIdx].name, 14, grey)
+        presetValue = v
+        row.addView(labelCell("Preset"))
+        row.addView(v)
+        row.setOnClickListener {
+            if (rendering) return@setOnClickListener
+            presetIdx = (presetIdx + 1) % PRESETS.size
+            style = PRESETS[presetIdx].defaults
+            v.text = PRESETS[presetIdx].name
+            applyStyleToViews()
+        }
+        return row
+    }
+
+    private fun applyStyleToViews() {
+        for (u in swatchUpdaters) u()
+        fontValue?.text = fontLabel(style)
+        refreshPreview()
+    }
+
+    private fun updateLyricsNote() {
+        val raw = info?.lyricsRaw ?: ""
+        lyricsNote?.apply {
+            if (raw.isBlank()) {
+                text = "No lyrics found in this file. Tap to load an .lrc or .txt file."
+                setTextColor(0xFFE0A040.toInt())
+            } else {
+                text = if (Regex("""\[\d+:\d+""").containsMatchIn(raw)) "Lyrics: synced, read from the file"
+                else "Lyrics: plain text, spread evenly over the song"
+                setTextColor(grey)
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ dialogs
+
+    private fun darkDialog(): Dialog = Dialog(this).apply {
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+    }
+
+    private fun dialogBox() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(18), dp(18), dp(18), dp(12))
+        background = GradientDrawable().apply {
+            setColor(0xFF0E0E0E.toInt())
+            cornerRadius = dp(18).toFloat()
+            setStroke(dp(1), 0xFF262626.toInt())
+        }
+    }
+
+    private fun showDialog(d: Dialog, box: View) {
+        d.setContentView(box)
+        d.show()
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.9f).toInt(), WRAP)
+    }
+
+    private fun optionRow(label: String, selected: Boolean, onClick: () -> Unit) =
+        tv(if (selected) "✓  $label" else label, 16, if (selected) Color.WHITE else 0xFFAAAAAA.toInt(), selected).apply {
+            setPadding(dp(8), dp(14), dp(8), dp(14))
+            setOnClickListener { onClick() }
+        }
+
+    private fun pickColor(title: String, current: Int, onPick: (Int) -> Unit) {
+        val d = darkDialog()
+        val box = dialogBox()
+        box.addView(tv(title, 17, Color.WHITE, true))
+
+        val palette = listOf(
+            0xFF000000, 0xFF0B0A09, 0xFF1A1A1A, 0xFF333333, 0xFF666666,
+            0xFF999999, 0xFFB3A58F, 0xFFD8D8D8, 0xFFF1E8D8, 0xFFFFFFFF,
+            0xFFF0A546, 0xFFFFC857, 0xFFFF7A3D, 0xFFE63946, 0xFFFF4D8D,
+            0xFFB44CFF, 0xFF6C5CE7, 0xFF3D7BFF, 0xFF00B7FF, 0xFF00E5C7,
+            0xFF2ECC71, 0xFFA3E635, 0xFFFFE600, 0xFFFF9F1C, 0xFF8B5E3C
+        ).map { it.toInt() }
+
+        for (rowColors in palette.chunked(5)) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = lp(WRAP, WRAP, 6)
+            }
+            for (c in rowColors) {
+                val sw = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(c)
+                        setStroke(dp(2), if (c == current) Color.WHITE else 0x44FFFFFF)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    }
+                    setOnClickListener { onPick(c); d.dismiss() }
+                }
+                row.addView(sw)
+            }
+            box.addView(row)
+        }
+
+        val hex = EditText(this).apply {
+            setText(String.format(Locale.ROOT, "#%06X", current and 0xFFFFFF))
+            hint = "#RRGGBB"
+            setHintTextColor(0xFF666666.toInt())
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            filters = arrayOf(InputFilter.LengthFilter(7))
+            background = rounded(0xFF1A1A1A.toInt(), 10)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = lp(MATCH, WRAP, 12)
+        }
+        box.addView(hex)
+        val err = tv("", 12, 0xFFE05555.toInt())
+        box.addView(err)
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+        }
+        actions.addView(tv("Cancel", 15, grey).apply {
+            setPadding(dp(12), dp(12), dp(12), dp(6))
+            setOnClickListener { d.dismiss() }
+        })
+        actions.addView(tv("Apply hex", 15, Color.WHITE, true).apply {
+            setPadding(dp(16), dp(12), dp(4), dp(6))
+            setOnClickListener {
+                val raw = hex.text.toString().trim()
+                try {
+                    val parsed = Color.parseColor(if (raw.startsWith("#")) raw else "#$raw")
+                    onPick(parsed or 0xFF000000.toInt())
+                    d.dismiss()
+                } catch (_: Exception) {
+                    err.text = "Use 6 hex digits, like #F0A546"
+                }
+            }
+        })
+        box.addView(actions)
+        showDialog(d, box)
+    }
+
+    private fun pickFont() {
+        val d = darkDialog()
+        val box = dialogBox()
+        box.addView(tv("Font", 17, Color.WHITE, true))
+        val opts = listOf(
+            "cond" to "Condensed", "sans" to "Sans", "serif" to "Serif", "mono" to "Mono", "script" to "Script"
+        )
+        for ((k, n) in opts) {
+            box.addView(optionRow(n, style.font == k) {
+                style = style.copy(font = k)
+                fontValue?.text = fontLabel(style)
+                refreshPreview()
+                d.dismiss()
+            })
+        }
+        box.addView(optionRow("Use my own font file (.ttf / .otf)", style.font == "custom") {
+            d.dismiss()
+            startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 2
+            )
+        })
+        showDialog(d, box)
+    }
+
+    // ------------------------------------------------------------------ picking files
+
+    private fun pickSong() {
+        if (rendering) return
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 1
+        )
+    }
+
+    private fun pickLyrics() {
+        startActivityForResult(
+            Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 3
+        )
     }
 
     @Deprecated("Deprecated in Java")
@@ -143,72 +483,180 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
         if (resultCode != RESULT_OK || uri == null) return
-        if (requestCode == 1) {
-            audioUri = uri
-            tvAudio.text = nameOf(uri)
-            try {
-                val mr = MediaMetadataRetriever()
-                mr.setDataSource(this, uri)
-                if (etTitle.text.isBlank()) etTitle.setText(mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: "")
-                if (etArtist.text.isBlank()) etArtist.setText(mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: "")
-                val pic = mr.embeddedPicture
-                if (cover == null && pic != null) {
-                    cover = BitmapFactory.decodeByteArray(pic, 0, pic.size)
-                    preview.setImageBitmap(cover)
-                    tvCover.text = "Cover taken from the song"
-                }
-                mr.release()
-            } catch (_: Throwable) {}
-        } else if (requestCode == 2) {
-            try {
-                contentResolver.openInputStream(uri)?.use { cover = BitmapFactory.decodeStream(it) }
-                preview.setImageBitmap(cover)
-                tvCover.text = nameOf(uri)
-            } catch (e: Throwable) {
-                status.text = "Could not open image: ${e.message}"
-            }
+        when (requestCode) {
+            1 -> loadSong(uri)
+            2 -> loadFont(uri)
+            3 -> loadLrc(uri)
         }
     }
 
+    private fun decodeSmall(b: ByteArray): Bitmap? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(b, 0, b.size, o)
+        var s = 1
+        while (o.outWidth / s > 2048 || o.outHeight / s > 2048) s *= 2
+        val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+        return BitmapFactory.decodeByteArray(b, 0, b.size, o2)
+    }
+
+    private fun loadSong(uri: Uri) {
+        if (rendering) return
+        Toast.makeText(this, "Reading song…", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val mr = MediaMetadataRetriever()
+                mr.setDataSource(this, uri)
+                val tTitle = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                val tArtist = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    ?: mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                val dur = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                val pic = mr.embeddedPicture
+                mr.release()
+                val cover = if (pic != null) decodeSmall(pic) else null
+                val lyr = TagReader.lyrics(this, uri)
+                val title = tTitle?.takeIf { it.isNotBlank() } ?: nameOf(uri).substringBeforeLast('.')
+                val si = SongInfo(title, tArtist ?: "", cover, lyr, dur)
+                runOnUiThread {
+                    audioUri = uri
+                    info = si
+                    showEdit()
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    Toast.makeText(this, "Could not read this file: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun loadLrc(uri: Uri) {
+        val inf = info ?: return
+        try {
+            val txt = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+            info = inf.copy(lyricsRaw = txt.removePrefix("\uFEFF"))
+            updateLyricsNote()
+            refreshPreview()
+        } catch (e: Throwable) {
+            Toast.makeText(this, "Could not read that file: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun loadFont(uri: Uri) {
+        try {
+            val f = File(filesDir, "custom_font.bin")
+            contentResolver.openInputStream(uri)?.use { i -> f.outputStream().use { o -> i.copyTo(o) } }
+            val head = f.inputStream().use { s -> ByteArray(4).also { s.read(it) } }
+            val tag = String(head, Charsets.ISO_8859_1)
+            val ok = tag == "OTTO" || tag == "true" || tag == "ttcf" ||
+                (head[0].toInt() == 0 && head[1].toInt() == 1 && head[2].toInt() == 0 && head[3].toInt() == 0)
+            if (!ok) {
+                Toast.makeText(this, "That file is not a .ttf / .otf font", Toast.LENGTH_LONG).show()
+                return
+            }
+            Typeface.createFromFile(f)
+            style = style.copy(font = "custom", fontPath = f.path, fontName = nameOf(uri).substringBeforeLast('.'))
+            fontValue?.text = fontLabel(style)
+            refreshPreview()
+        } catch (e: Throwable) {
+            Toast.makeText(this, "Could not load that font: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ------------------------------------------------------------------ preview + render
+
+    private fun refreshPreview() {
+        val inf = info ?: return
+        val st = style
+        val p = PRESETS[presetIdx]
+        val gen = ++previewGen
+        Thread {
+            try {
+                val w = 1280
+                val h = 720
+                val dur = if (inf.durationMs > 0) inf.durationMs else 180_000L
+                val scene = p.create(inf, st, Analysis.demo(), dur, w, h, true)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                scene.draw(Canvas(bmp), (dur * 0.35).toLong())
+                runOnUiThread { if (gen == previewGen) preview?.setImageBitmap(bmp) }
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
     private fun create() {
-        val a = audioUri
-        if (a == null) { status.text = "Choose a song first"; return }
-        val info = SongInfo(etTitle.text.toString(), etArtist.text.toString(), cover, etLyrics.text.toString())
-        val preset = presetIdx
-        val ratio = RATIOS[ratioIdx]
-        btnCreate.isEnabled = false
+        val a = audioUri ?: return
+        val inf = info ?: return
+        if (rendering) return
+        rendering = true
+        btnCreate?.isEnabled = false
+        btnOpen?.visibility = View.GONE
+        bar?.apply { progress = 0; visibility = View.VISIBLE }
+        status?.text = "Starting…"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        bar.progress = 0
-        status.text = "Rendering... keep the app open"
+        val st = style
+        val p = PRESETS[presetIdx]
         Thread {
             try {
                 val out = File(cacheDir, "out.mp4")
-                VideoRenderer.render(this, a, info, preset, ratio, out) { p ->
-                    runOnUiThread { bar.progress = p; status.text = "Rendering $p%" }
+                VideoRenderer.render(this, a, inf, p, st, out) { stage, pct ->
+                    runOnUiThread {
+                        bar?.progress = pct
+                        status?.text = "$stage $pct%"
+                    }
                 }
-                val name = saveToMovies(out)
-                runOnUiThread { status.text = "Done. Saved to Movies/SongVideos/$name" }
+                val uri = saveToMovies(out)
+                runOnUiThread {
+                    savedUri = uri
+                    status?.text = "Done. Saved in Movies/SongVideos"
+                    btnOpen?.visibility = View.VISIBLE
+                }
             } catch (e: Throwable) {
-                runOnUiThread { status.text = "Failed: ${e.message ?: e.javaClass.simpleName}" }
+                runOnUiThread { status?.text = "Failed: ${e.message ?: e.javaClass.simpleName}" }
             } finally {
                 runOnUiThread {
-                    btnCreate.isEnabled = true
+                    rendering = false
+                    btnCreate?.isEnabled = true
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
         }.start()
     }
 
-    private fun saveToMovies(f: File): String {
+    private fun saveToMovies(f: File): Uri {
         val name = "SongVideo_${System.currentTimeMillis()}.mp4"
         val cv = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SongVideos")
         }
-        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)!!
+        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
+            ?: throw IllegalStateException("Could not create the file in Movies")
         contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
         f.delete()
-        return name
+        return uri
+    }
+
+    private fun openVideo() {
+        val u = savedUri ?: return
+        try {
+            startActivity(
+                Intent(Intent.ACTION_VIEW).setDataAndType(u, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            )
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "No video player found", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (rendering) {
+            Toast.makeText(this, "Still rendering, please wait", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (onEdit) {
+            showHome()
+            return
+        }
+        super.onBackPressed()
     }
 }
