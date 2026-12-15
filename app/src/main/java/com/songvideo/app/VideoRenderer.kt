@@ -9,51 +9,102 @@ import java.io.File
 import java.nio.ByteBuffer
 
 object VideoRenderer {
+    private const val W = 1920
+    private const val H = 1080
     private const val FPS = 30
 
+    // The only audio types Android's MP4 muxer can take untouched.
+    private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb")
+
     fun render(
-        ctx: Context, audioUri: Uri, info: SongInfo, preset: Int, ratio: Ratio,
-        outFile: File, onProgress: (Int) -> Unit
+        ctx: Context, audioUri: Uri, info: SongInfo, preset: PresetDef, style: Style,
+        outFile: File, onProgress: (String, Int) -> Unit
     ) {
-        val w = ratio.w
-        val h = ratio.h
-
         val ex = MediaExtractor()
-        ex.setDataSource(ctx, audioUri, null)
-        var aIdx = -1
-        for (i in 0 until ex.trackCount) {
-            val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
-            if (mime.startsWith("audio/")) { aIdx = i; break }
-        }
-        require(aIdx >= 0) { "No audio track found in this file" }
-        ex.selectTrack(aIdx)
-        val aFmt = ex.getTrackFormat(aIdx)
-        val durationUs = aFmt.getLong(MediaFormat.KEY_DURATION)
-
-        val scene = Scene(info, preset, w, h, durationUs / 1000)
-
-        if (outFile.exists()) outFile.delete()
-        val muxer = MediaMuxer(outFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var enc: MediaCodec? = null
+        var muxer: MediaMuxer? = null
         var started = false
         try {
-            // Audio track is added first so unsupported audio formats fail immediately.
-            val aTrack = muxer.addTrack(aFmt)
+            ex.setDataSource(ctx, audioUri, null)
+            var aIdx = -1
+            for (i in 0 until ex.trackCount) {
+                val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("audio/")) { aIdx = i; break }
+            }
+            require(aIdx >= 0) { "No audio track found in this file" }
+            ex.selectTrack(aIdx)
+            val aFmt = ex.getTrackFormat(aIdx)
+            val aMime = aFmt.getString(MediaFormat.KEY_MIME) ?: ""
+            if (aMime !in AUDIO_OK) {
+                throw IllegalStateException(
+                    "This song is ${aMime.removePrefix("audio/")}. To keep the audio untouched it must be AAC (.m4a). " +
+                        "MP3, FLAC, WAV and OGG can't be copied into an MP4 without changing them."
+                )
+            }
+            val durationUs = if (aFmt.containsKey(MediaFormat.KEY_DURATION)) aFmt.getLong(MediaFormat.KEY_DURATION)
+            else info.durationMs * 1000L
+            require(durationUs > 0) { "Could not read the song length" }
+            val stereo = aFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) && aFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) >= 2
+            val total = (durationUs * FPS / 1_000_000L).toInt().coerceAtLeast(1)
 
-            val fmt = MediaFormat.createVideoFormat("video/avc", w, h)
+            // 1. Measure the song (spectrum + VU). Never touches the audio that goes into the video.
+            var note = ""
+            onProgress("Analyzing audio", 0)
+            val analysis = try {
+                AudioAnalyzer.analyze(ctx, audioUri, FPS, total) { p -> onProgress("Analyzing audio", p * 15 / 100) }
+            } catch (_: Throwable) {
+                note = " (spectrum stays flat: could not read the audio)"
+                Analysis.flat(total, FPS)
+            }
+
+            // 2. Scene
+            val scene = preset.create(info, style, analysis, durationUs / 1000, W, H, stereo)
+
+            // 3. Muxer + audio track (original compressed samples, no decode / re-encode)
+            if (outFile.exists()) outFile.delete()
+            val m = MediaMuxer(outFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = m
+            val aTrack = m.addTrack(aFmt)
+
+            val maxIn = if (aFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) aFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
+            val abuf = ByteBuffer.allocate(maxOf(maxIn, 1 shl 20))
+            val ai = MediaCodec.BufferInfo()
+            var audioDone = false
+
+            // Copies original audio samples up to limitUs, so audio and video stay interleaved in the file.
+            fun pumpAudio(limitUs: Long) {
+                while (!audioDone) {
+                    val t = ex.sampleTime
+                    if (t < 0) { audioDone = true; break }
+                    if (t > limitUs) break
+                    abuf.clear()
+                    val n = ex.readSampleData(abuf, 0)
+                    if (n < 0) { audioDone = true; break }
+                    val flags = if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                    ai.set(0, n, t, flags)
+                    m.writeSampleData(aTrack, abuf, ai)
+                    ex.advance()
+                }
+            }
+
+            // 4. Video encoder
+            val fmt = MediaFormat.createVideoFormat("video/avc", W, H)
             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, 10_000_000)
             fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             val e = MediaCodec.createEncoderByType("video/avc")
             enc = e
             e.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             e.start()
 
-            val total = (durationUs * FPS / 1_000_000L).toInt().coerceAtLeast(1)
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
-            val px = IntArray(w * h)
+            val px = IntArray(W * H)
+            val yRow = ByteArray(W)
             val bi = MediaCodec.BufferInfo()
             var fed = 0
             var inputDone = false
@@ -70,57 +121,52 @@ object VideoRenderer {
                         } else {
                             val tUs = fed * 1_000_000L / FPS
                             scene.draw(canvas, tUs / 1000)
-                            bmp.getPixels(px, 0, w, 0, 0, w, h)
-                            fillImage(e.getInputImage(ii)!!, px, w, h)
-                            e.queueInputBuffer(ii, 0, w * h * 3 / 2, tUs, 0)
+                            bmp.getPixels(px, 0, W, 0, 0, W, H)
+                            fillImage(e.getInputImage(ii)!!, px, yRow)
+                            e.queueInputBuffer(ii, 0, W * H * 3 / 2, tUs, 0)
                             fed++
-                            if (fed % 15 == 0) onProgress(fed * 99 / total)
+                            if (fed % 15 == 0) onProgress("Rendering$note", 15 + fed * 84 / total)
+                            if (started) pumpAudio(tUs)
                         }
                     }
                 }
-                val oi = e.dequeueOutputBuffer(bi, 10_000)
-                if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    vTrack = muxer.addTrack(e.outputFormat)
-                    muxer.start()
-                    started = true
-                } else if (oi >= 0) {
+                while (true) {
+                    val oi = e.dequeueOutputBuffer(bi, if (inputDone) 10_000L else 0L)
+                    if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                    if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        vTrack = m.addTrack(e.outputFormat)
+                        m.start()
+                        started = true
+                        continue
+                    }
+                    if (oi < 0) continue
                     val buf = e.getOutputBuffer(oi)!!
                     if (bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) bi.size = 0
                     if (bi.size > 0 && started) {
                         buf.position(bi.offset)
                         buf.limit(bi.offset + bi.size)
-                        muxer.writeSampleData(vTrack, buf, bi)
+                        m.writeSampleData(vTrack, buf, bi)
                     }
                     e.releaseOutputBuffer(oi, false)
-                    if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+                    if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { outDone = true; break }
                 }
             }
 
-            // Original audio: compressed samples are copied as-is. No decode, no re-encode.
-            val maxIn = if (aFmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) aFmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
-            val abuf = ByteBuffer.allocate(maxOf(maxIn, 1 shl 20))
-            val ai = MediaCodec.BufferInfo()
-            ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            while (true) {
-                abuf.clear()
-                val n = ex.readSampleData(abuf, 0)
-                if (n < 0) break
-                val flags = if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                ai.set(0, n, ex.sampleTime, flags)
-                muxer.writeSampleData(aTrack, abuf, ai)
-                ex.advance()
-            }
-            onProgress(100)
+            pumpAudio(Long.MAX_VALUE)
+            onProgress("Finishing", 100)
         } finally {
             try { enc?.stop() } catch (_: Throwable) {}
             try { enc?.release() } catch (_: Throwable) {}
-            try { if (started) muxer.stop() } catch (_: Throwable) {}
-            try { muxer.release() } catch (_: Throwable) {}
+            try { if (started) muxer?.stop() } catch (_: Throwable) {}
+            try { muxer?.release() } catch (_: Throwable) {}
             try { ex.release() } catch (_: Throwable) {}
         }
     }
 
-    private fun fillImage(img: android.media.Image, px: IntArray, w: Int, h: Int) {
+    /** ARGB pixels -> YUV420 (BT.709, limited range, same as the colour tags on the video). */
+    private fun fillImage(img: Image, px: IntArray, yRow: ByteArray) {
+        val w = W
+        val h = H
         val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
         val yb = yP.buffer; val ub = uP.buffer; val vb = vP.buffer
         val yRs = yP.rowStride; val yPs = yP.pixelStride
@@ -129,13 +175,24 @@ object VideoRenderer {
 
         for (j in 0 until h) {
             val row = j * w
-            for (i in 0 until w) {
-                val p = px[row + i]
-                val r = (p shr 16) and 255
-                val g = (p shr 8) and 255
-                val b = p and 255
-                val y = ((66 * r + 129 * g + 25 * b + 128) shr 8) + 16
-                yb.put(j * yRs + i * yPs, y.toByte())
+            if (yPs == 1) {
+                for (i in 0 until w) {
+                    val p = px[row + i]
+                    val r = (p shr 16) and 255
+                    val g = (p shr 8) and 255
+                    val b = p and 255
+                    yRow[i] = (((47 * r + 157 * g + 16 * b + 128) shr 8) + 16).toByte()
+                }
+                yb.position(j * yRs)
+                yb.put(yRow, 0, w)
+            } else {
+                for (i in 0 until w) {
+                    val p = px[row + i]
+                    val r = (p shr 16) and 255
+                    val g = (p shr 8) and 255
+                    val b = p and 255
+                    yb.put(j * yRs + i * yPs, (((47 * r + 157 * g + 16 * b + 128) shr 8) + 16).toByte())
+                }
             }
         }
         for (j in 0 until h / 2) {
@@ -148,8 +205,8 @@ object VideoRenderer {
                     b += p and 255
                 }
                 r = r shr 2; g = g shr 2; b = b shr 2
-                val u = ((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128
-                val v = ((112 * r - 94 * g - 18 * b + 128) shr 8) + 128
+                val u = ((-26 * r - 87 * g + 112 * b + 128) shr 8) + 128
+                val v = ((112 * r - 102 * g - 10 * b + 128) shr 8) + 128
                 ub.put(j * uRs + i * uPs, u.toByte())
                 vb.put(j * vRs + i * vPs, v.toByte())
             }
