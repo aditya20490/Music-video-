@@ -22,8 +22,9 @@ private fun lighten(c: Int, t: Float) = mix(c, Color.WHITE, t)
 private fun darken(c: Int, t: Float) = mix(c, Color.BLACK, t)
 
 /**
- * "Deck" preset. Every coordinate below is in the reference mockup's space (2576 x 1449)
- * and is scaled to the real video size, so you can tune positions straight from the image.
+ * "Deck" preset. Every coordinate is in a 2576 x 1449 design space and is scaled to the real
+ * video size. Left column: big cover on top, cassette deck below (same width).
+ * Right column: title + artist, full wrapped lyrics, spectrum, progress.
  */
 class DeckScene(
     info: SongInfo,
@@ -34,12 +35,43 @@ class DeckScene(
     private val h: Int,
     stereo: Boolean
 ) : Scene {
+
+    private companion object {
+        // right column
+        const val RX = 890f
+        const val RX2 = 2464f
+        const val RW = RX2 - RX
+        // left column
+        const val CX0 = 112f
+        const val CY0 = 92f
+        const val CW = 656f
+        const val DECK_X = 112f
+        const val DECK_Y = 782f
+        const val DECK_S = CW / 720f
+        // right column vertical layout
+        const val TY = 178f
+        const val LY0 = 262f
+        const val LY1 = 1000f
+        const val LC = 631f
+        const val GAP = 46f
+        const val SB = 1236f
+        const val HMAX = 210f
+        const val PY = 1292f
+        const val LABEL_Y = 1350f
+        // lyrics sizing
+        const val L_BASE = 100f
+        const val L_MIN = 30f
+        const val L_LH = 1.14f
+        const val L_MAXH = 420f
+    }
+
+    private class Wrapped(val rows: List<String>, val size: Float, val h: Float)
+
     private val dur: Long = max(1L, durationMs)
     private val sc = w / 2576f
     private val font = fontFor(st)
     private val title = info.title.ifBlank { "Untitled" }.uppercase()
     private val artist = info.artist.trim().uppercase()
-    private val badge = (if (stereo) "ANALOG STEREO" else "ANALOG MONO") + "  //  DECK PRESET"
     private val lines: List<LyricLine> =
         LyricParser.parse(info.lyricsRaw, dur).map { LyricLine(it.timeMs, it.text.uppercase()) }
     private val coverBmp: Bitmap = squareCrop(info.cover)
@@ -68,15 +100,15 @@ class DeckScene(
         color = 0xFFEEEEE8.toInt()
     }
 
-    private val lineSize = FloatArray(lines.size)
-    private val lineText = Array(lines.size) { "" }
+    // Every lyric line, wrapped into rows. Nothing is ever cut: long lines get smaller / more rows.
+    private val wrapped: List<Wrapped> = lines.map { fitLine(it.text) }
 
     // VU scale: dB -> needle angle (degrees from vertical, + = right)
     private val vuDb = floatArrayOf(-20f, -16f, -8f, -3f, 0f, 2f, 3f)
     private val vuTh = floatArrayOf(-33f, -25f, -12f, 0f, 11f, 22f, 28f)
 
     private val barShader = LinearGradient(
-        0f, 1035f, 0f, 1187f,
+        0f, SB - HMAX - 6f, 0f, SB,
         intArrayOf(lighten(st.accent, 0.6f), st.accent, darken(st.accent, 0.3f)),
         floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP
     )
@@ -88,7 +120,7 @@ class DeckScene(
         floatArrayOf(0f, 0.6f, 1f), Shader.TileMode.CLAMP
     )
     private val knobGlow = RadialGradient(
-        0f, 0f, 34f,
+        0f, 0f, 38f,
         intArrayOf(alphaC(st.accent, 0x80), alphaC(st.accent, 0)),
         null, Shader.TileMode.CLAMP
     )
@@ -97,8 +129,8 @@ class DeckScene(
         val c = Canvas(staticBmp)
         c.drawColor(st.bg)
         c.save(); c.scale(sc, sc)
-        glow(c, 560f, 400f, 660f, 0x46)
-        glow(c, 330f, 1160f, 520f, 0x24)
+        glow(c, CX0 + CW / 2f, CY0 + CW / 2f, 700f, 0x40)
+        glow(c, 440f, 1070f, 520f, 0x22)
         glow(c, 2250f, 330f, 950f, 0x1E)
         glow(c, 1700f, 900f, 800f, 0x0C)
         c.restore()
@@ -106,13 +138,18 @@ class DeckScene(
         c.save(); c.scale(sc, sc)
         drawFrame(c)
         drawCover(c)
-        drawDeck(c)
+        c.save(); deckXform(c); drawDeck(c); c.restore()
         drawTexts(c)
         c.restore()
-        fitLines()
     }
 
     // ---------------------------------------------------------------- helpers
+
+    private fun deckXform(c: Canvas) {
+        c.translate(DECK_X, DECK_Y)
+        c.scale(DECK_S, DECK_S)
+        c.translate(-200f, -662f)
+    }
 
     private fun line(c: Canvas, x1: Float, y1: Float, x2: Float, y2: Float, col: Int, wd: Float = 2f) {
         strokeP.color = col
@@ -179,13 +216,11 @@ class DeckScene(
         return Pair(sz, "$t…")
     }
 
-    private fun fitLines() {
-        textP.letterSpacing = 0f
-        for (i in lines.indices) {
-            val r = fit(textP, lines[i].text, 94f, 1186f, 0.5f)
-            lineSize[i] = r.first
-            lineText[i] = r.second
-        }
+    private fun ellipsize(p: Paint, text: String, maxW: Float): String {
+        if (p.measureText(text) <= maxW) return text
+        var t = text
+        while (t.length > 1 && p.measureText("$t…") > maxW) t = t.dropLast(1)
+        return "$t…"
     }
 
     private fun fmt(ms: Long): String {
@@ -204,6 +239,68 @@ class DeckScene(
         return vuTh.last()
     }
 
+    // ------------------------------------------------------------ lyric wrapping
+
+    /** Word-wraps text to maxW. A single word wider than maxW (or text with no spaces) is split by characters. */
+    private fun wrapText(text: String, size: Float, maxW: Float): List<String> {
+        textP.textSize = size
+        val out = ArrayList<String>()
+        val words = text.split(' ').filter { it.isNotEmpty() }
+        var cur = ""
+        for (w0 in words) {
+            var word = w0
+            while (textP.measureText(word) > maxW) {
+                if (cur.isNotEmpty()) { out.add(cur); cur = "" }
+                var n = word.length
+                while (n > 1 && textP.measureText(word.substring(0, n)) > maxW) n--
+                out.add(word.substring(0, n))
+                word = word.substring(n)
+            }
+            if (word.isEmpty()) continue
+            val trial = if (cur.isEmpty()) word else "$cur $word"
+            if (textP.measureText(trial) <= maxW) {
+                cur = trial
+            } else {
+                out.add(cur)
+                cur = word
+            }
+        }
+        if (cur.isNotEmpty()) out.add(cur)
+        return out
+    }
+
+    /** Biggest size (down to a floor) at which the whole line fits the height budget. Never truncates. */
+    private fun fitLine(text: String): Wrapped {
+        if (text.isBlank()) return Wrapped(emptyList(), L_BASE, L_BASE * L_LH)
+        textP.letterSpacing = 0f
+        val maxW = RW - 10f
+        var s = L_BASE
+        var rows = wrapText(text, s, maxW)
+        var hh = rows.size * s * L_LH
+        var guard = 0
+        while (hh > L_MAXH && s > L_MIN && guard < 60) {
+            s *= 0.94f
+            rows = wrapText(text, s, maxW)
+            hh = rows.size * s * L_LH
+            guard++
+        }
+        return Wrapped(rows, s, hh)
+    }
+
+    /** Top y of lyric block i when line `a` is the active (centred) one. */
+    private fun topFor(i: Int, a: Int): Float {
+        val hA = if (a >= 0 && a < wrapped.size) wrapped[a].h else 0f
+        if (i == a) return LC - hA / 2f
+        if (i > a) {
+            var y = LC + hA / 2f + GAP
+            for (j in (a + 1) until i) y += wrapped[j].h + GAP
+            return y
+        }
+        var y = LC - hA / 2f - GAP
+        for (j in (a - 1) downTo (i + 1)) y -= wrapped[j].h + GAP
+        return y - wrapped[i].h
+    }
+
     // ------------------------------------------------------------ static layer
 
     private fun drawFrame(c: Canvas) {
@@ -211,64 +308,57 @@ class DeckScene(
         val soft = alphaC(a, 0x3C)
         val faint = alphaC(a, 0x1C)
         val strong = alphaC(a, 0x7A)
+        val fw = 2576f
+        val fh = 1449f
+        val m = 40f
+        val len = 64f
 
-        c.save(); c.clipRect(200f, 160f, 1020f, 662f)
-        var x = 280f
-        while (x < 1020f) { line(c, x, 160f, x, 662f, faint, 1.5f); x += 80f }
-        for (k in -3..3) { val y = 388f + 75f * k; line(c, 200f, y, 1020f, y, faint, 1.5f) }
-        c.restore()
-
-        line(c, 100f, 388f, 1020f, 388f, alphaC(a, 0x50), 2f)
-        line(c, 320f, 330f, 320f, 445f, strong, 2f)
-        line(c, 800f, 330f, 800f, 445f, strong, 2f)
-
-        line(c, 100f, 160f, 2476f, 160f, soft, 2f)
-        line(c, 200f, 190f, 2375f, 190f, faint, 1.5f)
-        line(c, 200f, 65f, 200f, 1388f, soft, 2f)
-        line(c, 1053f, 65f, 1053f, 1388f, soft, 2f)
-        line(c, 2375f, 65f, 2375f, 1388f, soft, 2f)
-        line(c, 920f, 65f, 920f, 662f, faint, 1.5f)
-        line(c, 100f, 1187f, 2476f, 1187f, soft, 2f)
-        line(c, 100f, 1288f, 2476f, 1288f, faint, 1.5f)
-        line(c, 200f, 1388f, 2375f, 1388f, soft, 2f)
+        // thin outer border, close to the screen edge
+        rrect(c, m, m, fw - m, fh - m, 0f, 0, alphaC(a, 0x14), 1.5f)
 
         // corner brackets
-        line(c, 100f, 135f, 175f, 135f, strong); line(c, 175f, 65f, 175f, 135f, strong)
-        line(c, 2400f, 135f, 2476f, 135f, strong); line(c, 2400f, 65f, 2400f, 135f, strong)
-        line(c, 100f, 1312f, 175f, 1312f, strong); line(c, 175f, 1312f, 175f, 1388f, strong)
-        line(c, 2400f, 1312f, 2476f, 1312f, strong); line(c, 2400f, 1312f, 2400f, 1388f, strong)
+        line(c, m, m, m + len, m, strong, 3f); line(c, m, m, m, m + len, strong, 3f)
+        line(c, fw - m, m, fw - m - len, m, strong, 3f); line(c, fw - m, m, fw - m, m + len, strong, 3f)
+        line(c, m, fh - m, m + len, fh - m, strong, 3f); line(c, m, fh - m, m, fh - m - len, strong, 3f)
+        line(c, fw - m, fh - m, fw - m - len, fh - m, strong, 3f); line(c, fw - m, fh - m, fw - m, fh - m - len, strong, 3f)
 
         // crosshairs
-        line(c, 1218f, 62f, 1358f, 62f, strong); line(c, 1288f, 32f, 1288f, 92f, strong)
-        line(c, 33f, 722f, 100f, 722f, strong); line(c, 66f, 658f, 66f, 790f, strong)
-        line(c, 2476f, 722f, 2543f, 722f, strong); line(c, 2510f, 658f, 2510f, 790f, strong)
-        line(c, 1218f, 1392f, 1358f, 1392f, strong); line(c, 1288f, 1362f, 1288f, 1422f, strong)
+        line(c, 1258f, m, 1318f, m, strong); line(c, 1288f, m - 28f, 1288f, m + 28f, strong)
+        line(c, 1258f, fh - m, 1318f, fh - m, strong); line(c, 1288f, fh - m - 28f, 1288f, fh - m + 28f, strong)
+        line(c, m - 28f, 724f, m + 28f, 724f, strong); line(c, m, 696f, m, 752f, strong)
+        line(c, fw - m - 28f, 724f, fw - m + 28f, 724f, strong); line(c, fw - m, 696f, fw - m, 752f, strong)
 
-        // spectrum guide lines
-        for (k in 0..3) line(c, 1189f, 1027f + 40f * k, 2375f, 1027f + 40f * k, alphaC(a, 0x1E), 1.5f)
+        // column divider + title underline
+        line(c, 829f, CY0, 829f, 1357f, soft, 2f)
+        line(c, RX, 216f, RX2, 216f, faint, 1.5f)
+
+        // spectrum baseline + guide lines
+        line(c, RX, SB, RX2, SB, soft, 2f)
+        for (k in 0..3) line(c, RX, SB - HMAX - 10f + 58f * k, RX2, SB - HMAX - 10f + 58f * k, alphaC(a, 0x1E), 1.5f)
+
         // progress track
-        line(c, 1189f, 1238f, 2375f, 1238f, 0xFF3A3835.toInt(), 4f)
+        line(c, RX, PY, RX2, PY, 0xFF3A3835.toInt(), 4f)
     }
 
     private fun drawCover(c: Canvas) {
-        val r = RectF(360f, 188f, 760f, 588f)
+        val r = RectF(CX0, CY0, CX0 + CW, CY0 + CW)
         c.save()
         val path = Path()
-        path.addRoundRect(r, 8f, 8f, Path.Direction.CW)
+        path.addRoundRect(r, 10f, 10f, Path.Direction.CW)
         c.clipPath(path)
         c.drawBitmap(coverBmp, null, r, bmpP)
         fillP.shader = RadialGradient(
-            r.centerX(), r.centerY(), 285f,
+            r.centerX(), r.centerY(), CW * 0.72f,
             intArrayOf(0x00000000, 0x00000000, 0x66000000),
             floatArrayOf(0f, 0.62f, 1f), Shader.TileMode.CLAMP
         )
         c.drawRect(r, fillP)
         fillP.shader = null
         c.restore()
-        r.inset(2.5f, 2.5f)
+        r.inset(3f, 3f)
         strokeP.color = 0xAA8B7F6C.toInt()
         strokeP.strokeWidth = 5f
-        c.drawRoundRect(r, 6f, 6f, strokeP)
+        c.drawRoundRect(r, 8f, 8f, strokeP)
     }
 
     private fun drawDeck(c: Canvas) {
@@ -406,32 +496,50 @@ class DeckScene(
     }
 
     private fun drawTexts(c: Canvas) {
+        drawTitleRow(c)
+        monoP.textAlign = Paint.Align.RIGHT
+        monoP.textSize = 30f
+        monoP.color = 0xFF9C917E.toInt()
+        c.drawText(fmt(dur), RX2, LABEL_Y, monoP)
+    }
+
+    /** TITLE  •  ARTIST on one line. Shrinks to fit, then ellipsizes the artist as a last resort. */
+    private fun drawTitleRow(c: Canvas) {
         textP.textAlign = Paint.Align.LEFT
         textP.letterSpacing = 0f
-        val t = fit(textP, title, 86f, 1186f)
+        val hasArtist = artist.isNotEmpty()
+        val baseT = 104f
+        val baseA = 62f
+        textP.textSize = baseT
+        val tw0 = textP.measureText(title)
+        textP.textSize = baseA
+        val aw0 = if (hasArtist) textP.measureText(artist) else 0f
+        val extra0 = if (hasArtist) 2f * 30f + 2f * 5.5f else 0f
+        val k = (RW / (tw0 + aw0 + extra0)).coerceIn(0.45f, 1f)
+        val tsz = baseT * k
+        val asz = baseA * k
+        val gap = 30f * k
+        val dr = 5.5f * k
+
+        textP.textSize = tsz
+        val tText = ellipsize(textP, title, RW)
+        val tw = textP.measureText(tText)
         textP.color = st.title
-        textP.textSize = t.first
-        c.drawText(t.second, 1189f, 270f, textP)
+        c.drawText(tText, RX, TY, textP)
 
-        if (artist.isNotEmpty()) {
-            val a = fit(textP, artist, 52f, 1186f)
-            textP.color = st.artist
-            textP.textSize = a.first
-            c.drawText(a.second, 1189f, 332f, textP)
+        if (hasArtist) {
+            val room = RW - tw - 2f * gap - 2f * dr
+            if (room > asz * 2f) {
+                textP.textSize = asz
+                val aText = ellipsize(textP, artist, room)
+                val dx = RX + tw + gap + dr
+                fillP.shader = null
+                fillP.color = st.artist
+                c.drawCircle(dx, TY - tsz * 0.32f, dr, fillP)
+                textP.color = st.artist
+                c.drawText(aText, dx + dr + gap, TY, textP)
+            }
         }
-
-        textP.letterSpacing = 0.04f
-        textP.textSize = 29f
-        val bw = min(textP.measureText(badge), 1100f)
-        rrect(c, 1189f, 360f, 1189f + bw + 36f, 410f, 9f, alphaC(st.artist, 0x16), alphaC(st.artist, 0x55), 2f)
-        textP.color = mix(st.artist, st.title, 0.15f)
-        c.drawText(badge, 1189f + 18f, 395f, textP)
-        textP.letterSpacing = 0f
-
-        monoP.textAlign = Paint.Align.RIGHT
-        monoP.textSize = 27f
-        monoP.color = 0xFF9C917E.toInt()
-        c.drawText(fmt(dur), 2375f, 1282f, monoP)
     }
 
     // ------------------------------------------------------------ dynamic layer
@@ -441,10 +549,13 @@ class DeckScene(
         c.save()
         c.scale(sc, sc)
         val frame = (tMs * an.fps / 1000L).toInt()
+        c.save()
+        deckXform(c)
         reels(c, tMs)
         needle(c, 228f, an.vl(frame))
         needle(c, 470f, an.vr(frame))
         counter(c, tMs)
+        c.restore()
         lyricsLayer(c, tMs)
         spectrum(c, frame)
         progress(c, tMs)
@@ -556,32 +667,41 @@ class DeckScene(
         for (i in lines.indices) {
             if (lines[i].timeMs <= tMs) idx = i else break
         }
-        val e = if (idx >= 0) ease(((tMs - lines[idx].timeMs) / 300f).coerceIn(0f, 1f)) else 1f
+        val e = if (idx >= 0) ease(((tMs - lines[idx].timeMs) / 350f).coerceIn(0f, 1f)) else 1f
+        val prevA = if (idx >= 0) idx - 1 else -1
+
         c.save()
-        c.clipRect(1150f, 520f, 2420f, 940f)
+        c.clipRect(RX - 30f, LY0 - 10f, RX2 + 30f, LY1 + 10f)
         textP.textAlign = Paint.Align.LEFT
         textP.letterSpacing = 0f
-        for (k in -2..2) {
-            val i = idx + k
+        for (i in (idx - 2)..(idx + 2)) {
             if (i < 0 || i >= lines.size) continue
-            val pos = k + (1f - e)
+            val wl = wrapped[i]
+            if (wl.rows.isEmpty()) continue
+            val pos = (i - idx) + (1f - e)
             val ap = abs(pos)
             if (ap >= 2f) continue
-            if (lineText[i].isBlank()) continue
+            val top = topFor(i, idx) * e + topFor(i, prevA) * (1f - e)
             val col = mix(st.lyricOff, st.lyricOn, (1f - ap).coerceIn(0f, 1f))
-            val a = ((2f - ap).coerceIn(0f, 1f) * Color.alpha(col)).toInt()
-            textP.color = alphaC(col, a)
-            textP.textSize = lineSize[i]
-            c.drawText(lineText[i], 1189f, 762f + pos * 122f, textP)
+            val aMain = (2f - ap).coerceIn(0f, 1f)
+            textP.textSize = wl.size
+            val lh = wl.size * L_LH
+            for (r in wl.rows.indices) {
+                val mid = top + r * lh + lh / 2f
+                val edge = min((mid - LY0) / 80f, (LY1 - mid) / 80f).coerceIn(0f, 1f)
+                val a = (aMain * edge * Color.alpha(col)).toInt()
+                if (a <= 0) continue
+                textP.color = alphaC(col, a)
+                c.drawText(wl.rows[r], RX, top + r * lh + wl.size * 0.88f, textP)
+            }
         }
         c.restore()
     }
 
     private fun spectrum(c: Canvas, frame: Int) {
         val nb = Analysis.NBARS
-        val pitch = 1186f / nb
+        val pitch = RW / nb
         val bw = pitch * 0.72f
-        val hMax = 152f
         for (i in 0 until nb) {
             val v = an.bar(frame, i)
             var g = v
@@ -591,29 +711,29 @@ class DeckScene(
                 val q = an.bar(frame - a, i) * wgt
                 if (q > g) g = q
             }
-            val x = 1189f + i * pitch
-            if (g > v + 0.012f) c.drawRect(x, 1187f - g * hMax, x + bw, 1187f, ghostP)
-            c.drawRect(x, 1187f - max(v * hMax, 3f), x + bw, 1187f, barP)
+            val x = RX + i * pitch
+            if (g > v + 0.012f) c.drawRect(x, SB - g * HMAX, x + bw, SB, ghostP)
+            c.drawRect(x, SB - max(v * HMAX, 3f), x + bw, SB, barP)
         }
     }
 
     private fun progress(c: Canvas, tMs: Long) {
         val p = (tMs.toFloat() / dur).coerceIn(0f, 1f)
-        val x = 1189f + 1186f * p
+        val x = RX + RW * p
         val lite = lighten(st.accent, 0.35f)
-        line(c, 1189f, 1238f, x, 1238f, alphaC(st.accent, 0x40), 11f)
-        line(c, 1189f, 1238f, x, 1238f, lite, 4f)
+        line(c, RX, PY, x, PY, alphaC(st.accent, 0x40), 11f)
+        line(c, RX, PY, x, PY, lite, 4f)
         c.save()
-        c.translate(x, 1238f)
+        c.translate(x, PY)
         fillP.shader = knobGlow
-        c.drawCircle(0f, 0f, 34f, fillP)
+        c.drawCircle(0f, 0f, 38f, fillP)
         fillP.shader = null
         fillP.color = lite
-        c.drawCircle(0f, 0f, 11f, fillP)
+        c.drawCircle(0f, 0f, 12f, fillP)
         c.restore()
         monoP.textAlign = Paint.Align.LEFT
-        monoP.textSize = 27f
+        monoP.textSize = 30f
         monoP.color = 0xFF9C917E.toInt()
-        c.drawText(fmt(tMs), 1189f, 1282f, monoP)
+        c.drawText(fmt(tMs), RX, LABEL_Y, monoP)
     }
 }
