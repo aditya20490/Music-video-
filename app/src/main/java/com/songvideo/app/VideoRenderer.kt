@@ -7,14 +7,26 @@ import android.media.*
 import android.net.Uri
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 object VideoRenderer {
     private const val W = 1920
     private const val H = 1080
     private const val FPS = 30
+    private const val POOL = 3
 
     // The only audio types Android's MP4 muxer can take untouched.
     private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb")
+
+    /** One drawn frame handed from the drawing thread to the encoder thread. px == null means "no more frames". */
+    private class Frame(val px: IntArray?)
+
+    private val END = Frame(null)
 
     fun render(
         ctx: Context, audioUri: Uri, info: SongInfo, preset: PresetDef, style: Style,
@@ -24,6 +36,8 @@ object VideoRenderer {
         var enc: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var started = false
+        var producerThread: Thread? = null
+        var pool: ExecutorService? = null
         try {
             ex.setDataSource(ctx, audioUri, null)
             var aIdx = -1
@@ -101,10 +115,36 @@ object VideoRenderer {
             e.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             e.start()
 
-            val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            val px = IntArray(W * H)
-            val yRow = ByteArray(W)
+            // 5. Speed: frames are drawn on their own thread (always a few frames ahead),
+            //    and the colour conversion is split over several CPU cores.
+            val nThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            val workers = Executors.newFixedThreadPool(nThreads)
+            pool = workers
+            val rows = Array(nThreads) { ByteArray(W) }
+            val free = ArrayBlockingQueue<IntArray>(POOL)
+            repeat(POOL) { free.put(IntArray(W * H)) }
+            val ready = ArrayBlockingQueue<Frame>(POOL + 1)
+            val failure = AtomicReference<Throwable?>(null)
+            val producer = Thread {
+                try {
+                    val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                    val canvas = Canvas(bmp)
+                    for (f in 0 until total) {
+                        val px = free.take()
+                        scene.draw(canvas, (f * 1_000_000L / FPS) / 1000)
+                        bmp.getPixels(px, 0, W, 0, 0, W, H)
+                        ready.put(Frame(px))
+                    }
+                } catch (t: Throwable) {
+                    failure.set(t)
+                } finally {
+                    ready.offer(END)
+                }
+            }
+            producer.isDaemon = true
+            producerThread = producer
+            producer.start()
+
             val bi = MediaCodec.BufferInfo()
             var fed = 0
             var inputDone = false
@@ -119,11 +159,11 @@ object VideoRenderer {
                             e.queueInputBuffer(ii, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
+                            val px = nextFrame(ready, failure, producer)
                             val tUs = fed * 1_000_000L / FPS
-                            scene.draw(canvas, tUs / 1000)
-                            bmp.getPixels(px, 0, W, 0, 0, W, H)
-                            fillImage(e.getInputImage(ii)!!, px, yRow)
+                            convert(workers, nThreads, rows, e.getInputImage(ii)!!, px)
                             e.queueInputBuffer(ii, 0, W * H * 3 / 2, tUs, 0)
+                            free.put(px)
                             fed++
                             if (fed % 15 == 0) onProgress("Rendering$note", 15 + fed * 84 / total)
                             if (started) pumpAudio(tUs)
@@ -155,6 +195,8 @@ object VideoRenderer {
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
         } finally {
+            try { producerThread?.interrupt() } catch (_: Throwable) {}
+            try { pool?.shutdownNow() } catch (_: Throwable) {}
             try { enc?.stop() } catch (_: Throwable) {}
             try { enc?.release() } catch (_: Throwable) {}
             try { if (started) muxer?.stop() } catch (_: Throwable) {}
@@ -163,17 +205,52 @@ object VideoRenderer {
         }
     }
 
-    /** ARGB pixels -> YUV420 (BT.709, limited range, same as the colour tags on the video). */
-    private fun fillImage(img: Image, px: IntArray, yRow: ByteArray) {
-        val w = W
-        val h = H
+    /** Waits for the next drawn frame. Rethrows the drawing thread's error if it failed. */
+    private fun nextFrame(
+        ready: ArrayBlockingQueue<Frame>,
+        failure: AtomicReference<Throwable?>,
+        producer: Thread
+    ): IntArray {
+        while (true) {
+            val f = ready.poll(250, TimeUnit.MILLISECONDS)
+            if (f != null) {
+                val px = f.px
+                if (px != null) return px
+                throw failure.get() ?: IllegalStateException("Frame drawing stopped early")
+            }
+            val err = failure.get()
+            if (err != null) throw err
+            if (!producer.isAlive && ready.isEmpty()) throw IllegalStateException("Frame drawing stopped early")
+        }
+    }
+
+    /** Splits the frame into horizontal bands and converts them on several cores at once. */
+    private fun convert(pool: ExecutorService, n: Int, rows: Array<ByteArray>, img: Image, px: IntArray) {
         val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
-        val yb = yP.buffer; val ub = uP.buffer; val vb = vP.buffer
         val yRs = yP.rowStride; val yPs = yP.pixelStride
         val uRs = uP.rowStride; val uPs = uP.pixelStride
         val vRs = vP.rowStride; val vPs = vP.pixelStride
+        val tasks = ArrayList<Callable<Unit>>(n)
+        for (b in 0 until n) {
+            val c0 = (H / 2) * b / n
+            val c1 = (H / 2) * (b + 1) / n
+            val yb = yP.buffer.duplicate()
+            val ub = uP.buffer.duplicate()
+            val vb = vP.buffer.duplicate()
+            val yRow = rows[b]
+            tasks.add(Callable<Unit> { band(yb, ub, vb, yRs, yPs, uRs, uPs, vRs, vPs, px, c0, c1, yRow) })
+        }
+        for (f in pool.invokeAll(tasks)) f.get()
+    }
 
-        for (j in 0 until h) {
+    /** ARGB -> YUV420 (BT.709, limited range, same as the colour tags on the video) for chroma rows c0 until c1. */
+    private fun band(
+        yb: ByteBuffer, ub: ByteBuffer, vb: ByteBuffer,
+        yRs: Int, yPs: Int, uRs: Int, uPs: Int, vRs: Int, vPs: Int,
+        px: IntArray, c0: Int, c1: Int, yRow: ByteArray
+    ) {
+        val w = W
+        for (j in c0 * 2 until c1 * 2) {
             val row = j * w
             if (yPs == 1) {
                 for (i in 0 until w) {
@@ -195,7 +272,7 @@ object VideoRenderer {
                 }
             }
         }
-        for (j in 0 until h / 2) {
+        for (j in c0 until c1) {
             for (i in 0 until w / 2) {
                 var r = 0; var g = 0; var b = 0
                 for (dy in 0..1) for (dx in 0..1) {
