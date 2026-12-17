@@ -9,6 +9,9 @@ import java.io.File
 
 interface Scene {
     fun draw(c: Canvas, tMs: Long)
+
+    /** True when every frame is identical. The renderer then draws and converts just once. */
+    val isStatic: Boolean get() = false
 }
 
 class LyricLine(val timeMs: Long, val text: String)
