@@ -18,8 +18,9 @@ import java.util.concurrent.locks.ReentrantLock
 object VideoRenderer {
     private const val FPS = 30
 
-    // The only audio types Android's MP4 muxer can take untouched.
-    private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb")
+    // Audio types that can go into the MP4 untouched. AAC etc. go through Android's muxer,
+    // MP3 ("audio/mpeg") goes through our own writer (Mp4Writer.kt), because Android's muxer refuses MP3.
+    private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb", "audio/mpeg")
 
     /** Drawing threads drop finished frames here (by frame number); the encoder loop picks them up in order. */
     private class Handoff {
@@ -72,7 +73,7 @@ object VideoRenderer {
         val vh = preset.height
         val ex = MediaExtractor()
         var enc: MediaCodec? = null
-        var muxer: MediaMuxer? = null
+        var muxer: OutMux? = null
         var started = false
         var pool: ExecutorService? = null
         val drawers = ArrayList<Thread>()
@@ -89,8 +90,8 @@ object VideoRenderer {
             val aMime = aFmt.getString(MediaFormat.KEY_MIME) ?: ""
             if (aMime !in AUDIO_OK) {
                 throw IllegalStateException(
-                    "This song is ${aMime.removePrefix("audio/")}. To keep the audio untouched it must be AAC (.m4a). " +
-                        "MP3, FLAC, WAV and OGG can't be copied into an MP4 without changing them."
+                    "This song is ${aMime.removePrefix("audio/")}. To keep the audio untouched it must be MP3 or AAC (.m4a). " +
+                        "FLAC, WAV and OGG can't be copied into an MP4 without changing them."
                 )
             }
             val durationUs = if (aFmt.containsKey(MediaFormat.KEY_DURATION)) aFmt.getLong(MediaFormat.KEY_DURATION)
@@ -123,7 +124,7 @@ object VideoRenderer {
 
             // 3. Muxer + audio track (original compressed samples, no decode / re-encode)
             if (outFile.exists()) outFile.delete()
-            val m = MediaMuxer(outFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val m: OutMux = if (aMime == "audio/mpeg") Mp4Writer(outFile) else AndroidMux(outFile)
             muxer = m
             val aTrack = m.addTrack(aFmt)
 
