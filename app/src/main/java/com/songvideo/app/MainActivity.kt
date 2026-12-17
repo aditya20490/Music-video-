@@ -519,12 +519,19 @@ class MainActivity : Activity() {
     }
 
     private fun decodeSmall(b: ByteArray): Bitmap? {
-        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(b, 0, b.size, o)
-        var s = 1
-        while (o.outWidth / s > 2048 || o.outHeight / s > 2048) s *= 2
-        val o2 = BitmapFactory.Options().apply { inSampleSize = s }
-        return BitmapFactory.decodeByteArray(b, 0, b.size, o2)
+        return try {
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(b, 0, b.size, o)
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null
+            // Videos are at most 1080 px tall, so a cover never needs more than 1080 px on its short side.
+            // Shrink by whole halves only while the short side stays at least 1080 (a 3000x3000 cover becomes 1500x1500).
+            var s = 1
+            while (minOf(o.outWidth, o.outHeight) / (s * 2) >= 1080 || maxOf(o.outWidth, o.outHeight) / s > 4096) s *= 2
+            val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+            BitmapFactory.decodeByteArray(b, 0, b.size, o2)
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun loadSong(uri: Uri) {
@@ -538,9 +545,14 @@ class MainActivity : Activity() {
                 val tArtist = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
                     ?: mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
                 val dur = mr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                val pic = mr.embeddedPicture
+                // Read the cover straight from the file first (works for huge 3000x3000 covers),
+                // and only ask Android's own reader if that finds nothing.
+                var cover: Bitmap? = TagReader.cover(this, uri)?.let { decodeSmall(it) }
+                if (cover == null) {
+                    val pic = try { mr.embeddedPicture } catch (_: Throwable) { null }
+                    if (pic != null) cover = decodeSmall(pic)
+                }
                 mr.release()
-                val cover = if (pic != null) decodeSmall(pic) else null
                 val lyr = TagReader.lyrics(this, uri)
                 val title = tTitle?.takeIf { it.isNotBlank() } ?: nameOf(uri).substringBeforeLast('.')
                 val si = SongInfo(title, tArtist ?: "", cover, lyr, dur)
