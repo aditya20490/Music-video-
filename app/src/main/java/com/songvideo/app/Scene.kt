@@ -63,7 +63,7 @@ fun squareCrop(src: Bitmap?): Bitmap {
     }
     val s = minOf(src.width, src.height)
     var out = Bitmap.createBitmap(src, (src.width - s) / 2, (src.height - s) / 2, s, s)
-    if (s > 1024) out = Bitmap.createScaledBitmap(out, 1024, 1024, true)
+    if (s > 1080) out = Bitmap.createScaledBitmap(out, 1080, 1080, true)
     return out
 }
 
