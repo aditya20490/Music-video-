@@ -12,21 +12,59 @@ import java.util.concurrent.Callable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
 
 object VideoRenderer {
     private const val W = 1920
     private const val H = 1080
     private const val FPS = 30
-    private const val POOL = 3
 
     // The only audio types Android's MP4 muxer can take untouched.
     private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb")
 
-    /** One drawn frame handed from the drawing thread to the encoder thread. px == null means "no more frames". */
-    private class Frame(val px: IntArray?)
+    /** Drawing threads drop finished frames here (by frame number); the encoder loop picks them up in order. */
+    private class Handoff {
+        private val lock = ReentrantLock()
+        private val cond = lock.newCondition()
+        private val map = HashMap<Int, IntArray>()
+        private var error: Throwable? = null
 
-    private val END = Frame(null)
+        fun put(i: Int, px: IntArray) {
+            lock.lock()
+            try {
+                map[i] = px
+                cond.signalAll()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun fail(t: Throwable) {
+            lock.lock()
+            try {
+                if (error == null) error = t
+                cond.signalAll()
+            } finally {
+                lock.unlock()
+            }
+        }
+
+        fun take(i: Int): IntArray {
+            lock.lock()
+            try {
+                while (true) {
+                    val px = map.remove(i)
+                    if (px != null) return px
+                    val e = error
+                    if (e != null) throw e
+                    cond.await(500, TimeUnit.MILLISECONDS)
+                }
+            } finally {
+                lock.unlock()
+            }
+        }
+    }
 
     fun render(
         ctx: Context, audioUri: Uri, info: SongInfo, preset: PresetDef, style: Style,
@@ -36,8 +74,8 @@ object VideoRenderer {
         var enc: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var started = false
-        var producerThread: Thread? = null
         var pool: ExecutorService? = null
+        val drawers = ArrayList<Thread>()
         try {
             ex.setDataSource(ctx, audioUri, null)
             var aIdx = -1
@@ -60,6 +98,7 @@ object VideoRenderer {
             require(durationUs > 0) { "Could not read the song length" }
             val stereo = aFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) && aFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) >= 2
             val total = (durationUs * FPS / 1_000_000L).toInt().coerceAtLeast(1)
+            val durMs = durationUs / 1000
 
             // 1. Measure the song (spectrum + VU). Never touches the audio that goes into the video.
             var note = ""
@@ -71,8 +110,8 @@ object VideoRenderer {
                 Analysis.flat(total, FPS)
             }
 
-            // 2. Scene
-            val scene = preset.create(info, style, analysis, durationUs / 1000, W, H, stereo)
+            // 2. First scene is built here so a broken preset fails immediately with a clear message.
+            val scene = preset.create(info, style, analysis, durMs, W, H, stereo)
 
             // 3. Muxer + audio track (original compressed samples, no decode / re-encode)
             if (outFile.exists()) outFile.delete()
@@ -110,40 +149,50 @@ object VideoRenderer {
             fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            fmt.setInteger(MediaFormat.KEY_PRIORITY, 1) // 1 = "not real-time": the chip may work at full speed
             val e = MediaCodec.createEncoderByType("video/avc")
             enc = e
             e.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             e.start()
 
-            // 5. Speed: frames are drawn on their own thread (always a few frames ahead),
-            //    and the colour conversion is split over several CPU cores.
-            val nThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-            val workers = Executors.newFixedThreadPool(nThreads)
+            // 5. Speed: several drawing threads, each with its own Scene, draw different frames at the same time.
+            //    Colour conversion is split over several cores. The encoder loop below takes frames in order.
+            val cores = Runtime.getRuntime().availableProcessors()
+            val nConv = cores.coerceIn(2, 4)
+            val nDraw = ((cores - 2) / 2).coerceIn(1, 3)
+            val workers = Executors.newFixedThreadPool(nConv)
             pool = workers
-            val rows = Array(nThreads) { ByteArray(W) }
-            val free = ArrayBlockingQueue<IntArray>(POOL)
-            repeat(POOL) { free.put(IntArray(W * H)) }
-            val ready = ArrayBlockingQueue<Frame>(POOL + 1)
-            val failure = AtomicReference<Throwable?>(null)
-            val producer = Thread {
-                try {
-                    val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    for (f in 0 until total) {
-                        val px = free.take()
-                        scene.draw(canvas, (f * 1_000_000L / FPS) / 1000)
-                        bmp.getPixels(px, 0, W, 0, 0, W, H)
-                        ready.put(Frame(px))
+            val rows = Array(nConv) { ByteArray(W) }
+            val poolSize = nDraw + 3
+            val free = ArrayBlockingQueue<IntArray>(poolSize)
+            repeat(poolSize) { free.put(IntArray(W * H)) }
+            val hand = Handoff()
+            val nextIdx = AtomicInteger(0)
+
+            for (d in 0 until nDraw) {
+                val firstScene = if (d == 0) scene else null
+                val th = Thread {
+                    try {
+                        val sc = firstScene ?: preset.create(info, style, analysis, durMs, W, H, stereo)
+                        val bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bmp)
+                        while (true) {
+                            // Take a buffer BEFORE claiming a frame number. This ordering makes a deadlock impossible.
+                            val px = free.take()
+                            val f = nextIdx.getAndIncrement()
+                            if (f >= total) { free.offer(px); break }
+                            sc.draw(canvas, (f * 1_000_000L / FPS) / 1000)
+                            bmp.getPixels(px, 0, W, 0, 0, W, H)
+                            hand.put(f, px)
+                        }
+                    } catch (t: Throwable) {
+                        hand.fail(t)
                     }
-                } catch (t: Throwable) {
-                    failure.set(t)
-                } finally {
-                    ready.offer(END)
                 }
+                th.isDaemon = true
+                drawers.add(th)
+                th.start()
             }
-            producer.isDaemon = true
-            producerThread = producer
-            producer.start()
 
             val bi = MediaCodec.BufferInfo()
             var fed = 0
@@ -159,11 +208,11 @@ object VideoRenderer {
                             e.queueInputBuffer(ii, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            val px = nextFrame(ready, failure, producer)
+                            val px = hand.take(fed)
                             val tUs = fed * 1_000_000L / FPS
-                            convert(workers, nThreads, rows, e.getInputImage(ii)!!, px)
+                            convert(workers, nConv, rows, e.getInputImage(ii)!!, px)
                             e.queueInputBuffer(ii, 0, W * H * 3 / 2, tUs, 0)
-                            free.put(px)
+                            free.offer(px)
                             fed++
                             if (fed % 15 == 0) onProgress("Rendering$note", 15 + fed * 84 / total)
                             if (started) pumpAudio(tUs)
@@ -195,32 +244,13 @@ object VideoRenderer {
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
         } finally {
-            try { producerThread?.interrupt() } catch (_: Throwable) {}
+            for (t in drawers) { try { t.interrupt() } catch (_: Throwable) {} }
             try { pool?.shutdownNow() } catch (_: Throwable) {}
             try { enc?.stop() } catch (_: Throwable) {}
             try { enc?.release() } catch (_: Throwable) {}
             try { if (started) muxer?.stop() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
             try { ex.release() } catch (_: Throwable) {}
-        }
-    }
-
-    /** Waits for the next drawn frame. Rethrows the drawing thread's error if it failed. */
-    private fun nextFrame(
-        ready: ArrayBlockingQueue<Frame>,
-        failure: AtomicReference<Throwable?>,
-        producer: Thread
-    ): IntArray {
-        while (true) {
-            val f = ready.poll(250, TimeUnit.MILLISECONDS)
-            if (f != null) {
-                val px = f.px
-                if (px != null) return px
-                throw failure.get() ?: IllegalStateException("Frame drawing stopped early")
-            }
-            val err = failure.get()
-            if (err != null) throw err
-            if (!producer.isAlive && ready.isEmpty()) throw IllegalStateException("Frame drawing stopped early")
         }
     }
 
