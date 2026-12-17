@@ -41,15 +41,20 @@ import java.util.Locale
 
 class MainActivity : Activity() {
 
-    private class ColorField(val label: String, val read: (Style) -> Int, val write: (Style, Int) -> Style)
+    private class ColorField(
+        val id: String,
+        val label: String,
+        val read: (Style) -> Int,
+        val write: (Style, Int) -> Style
+    )
 
     private val fields = listOf(
-        ColorField("Background", { it.bg }, { s, c -> s.copy(bg = c) }),
-        ColorField("Accent: spectrum, glow, lines", { it.accent }, { s, c -> s.copy(accent = c) }),
-        ColorField("Song title", { it.title }, { s, c -> s.copy(title = c) }),
-        ColorField("Artist and badge", { it.artist }, { s, c -> s.copy(artist = c) }),
-        ColorField("Lyrics: current line", { it.lyricOn }, { s, c -> s.copy(lyricOn = c) }),
-        ColorField("Lyrics: other lines", { it.lyricOff }, { s, c -> s.copy(lyricOff = c) })
+        ColorField("bg", "Background", { it.bg }, { s, c -> s.copy(bg = c) }),
+        ColorField("accent", "Accent: spectrum, glow, lines", { it.accent }, { s, c -> s.copy(accent = c) }),
+        ColorField("title", "Song title", { it.title }, { s, c -> s.copy(title = c) }),
+        ColorField("artist", "Artist name", { it.artist }, { s, c -> s.copy(artist = c) }),
+        ColorField("lyricOn", "Lyrics: current line", { it.lyricOn }, { s, c -> s.copy(lyricOn = c) }),
+        ColorField("lyricOff", "Lyrics: other lines", { it.lyricOff }, { s, c -> s.copy(lyricOff = c) })
     )
 
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
@@ -72,7 +77,6 @@ class MainActivity : Activity() {
     private var btnCreate: Button? = null
     private var btnOpen: Button? = null
     private var fontValue: TextView? = null
-    private var presetValue: TextView? = null
     private var lyricsNote: TextView? = null
     private val swatchUpdaters = ArrayList<() -> Unit>()
 
@@ -168,6 +172,9 @@ class MainActivity : Activity() {
         val inf = info ?: return
         onEdit = true
         swatchUpdaters.clear()
+        fontValue = null
+        lyricsNote = null
+        val preset = PRESETS[presetIdx]
 
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -196,38 +203,47 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.FIT_XY
             background = rounded(0xFF0A0A0A.toInt(), 10)
             clipToOutline = true
-            layoutParams = lp(MATCH, pw * 9 / 16, 6)
+            layoutParams = lp(MATCH, pw * preset.height / preset.width, 6)
         }
         preview = pv
         col.addView(pv)
 
-        val ln = tv("", 13, grey).apply { setPadding(0, dp(10), 0, 0) }
-        ln.setOnClickListener { if (!rendering && info?.lyricsRaw.isNullOrBlank()) pickLyrics() }
-        lyricsNote = ln
-        col.addView(ln)
-        updateLyricsNote()
-
-        col.addView(section("COLORS"))
-        for (f in fields) col.addView(colorRow(f))
-
-        col.addView(section("FONT"))
-        col.addView(fontRow())
+        if (preset.usesLyrics) {
+            val ln = tv("", 13, grey).apply { setPadding(0, dp(10), 0, 0) }
+            ln.setOnClickListener { if (!rendering && info?.lyricsRaw.isNullOrBlank()) pickLyrics() }
+            lyricsNote = ln
+            col.addView(ln)
+            updateLyricsNote()
+        }
 
         if (PRESETS.size > 1) {
             col.addView(section("PRESET"))
             col.addView(presetRow())
         }
 
-        col.addView(tv("Reset to default", 13, grey).apply {
-            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
-            setPadding(0, dp(16), 0, dp(6))
-            setOnClickListener {
-                if (!rendering) {
-                    style = PRESETS[presetIdx].defaults
-                    applyStyleToViews()
+        val shown = fields.filter { it.id in preset.roles }
+        if (shown.isNotEmpty()) {
+            col.addView(section("COLORS"))
+            for (f in shown) col.addView(colorRow(f))
+        }
+
+        if (preset.usesFont) {
+            col.addView(section("FONT"))
+            col.addView(fontRow())
+        }
+
+        if (shown.isNotEmpty() || preset.usesFont) {
+            col.addView(tv("Reset to default", 13, grey).apply {
+                paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
+                setPadding(0, dp(16), 0, dp(6))
+                setOnClickListener {
+                    if (!rendering) {
+                        style = PRESETS[presetIdx].defaults
+                        applyStyleToViews()
+                    }
                 }
-            }
-        })
+            })
+        }
 
         val bc = btn("Create video", true) { create() }.apply { layoutParams = lp(MATCH, WRAP, 18) }
         btnCreate = bc
@@ -302,16 +318,9 @@ class MainActivity : Activity() {
     private fun presetRow(): View {
         val row = rowBase()
         val v = tv(PRESETS[presetIdx].name, 14, grey)
-        presetValue = v
         row.addView(labelCell("Preset"))
         row.addView(v)
-        row.setOnClickListener {
-            if (rendering) return@setOnClickListener
-            presetIdx = (presetIdx + 1) % PRESETS.size
-            style = PRESETS[presetIdx].defaults
-            v.text = PRESETS[presetIdx].name
-            applyStyleToViews()
-        }
+        row.setOnClickListener { if (!rendering) pickPreset() }
         return row
     }
 
@@ -363,6 +372,25 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(14), dp(8), dp(14))
             setOnClickListener { onClick() }
         }
+
+    private fun pickPreset() {
+        val d = darkDialog()
+        val box = dialogBox()
+        box.addView(tv("Preset", 17, Color.WHITE, true))
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        PRESETS.forEachIndexed { i, p ->
+            list.addView(optionRow(p.name, i == presetIdx) {
+                d.dismiss()
+                if (i != presetIdx) {
+                    presetIdx = i
+                    style = PRESETS[i].defaults
+                    showEdit()
+                }
+            })
+        }
+        box.addView(ScrollView(this).apply { addView(list) })
+        showDialog(d, box)
+    }
 
     private fun pickColor(title: String, current: Int, onPick: (Int) -> Unit) {
         val d = darkDialog()
@@ -572,7 +600,7 @@ class MainActivity : Activity() {
         Thread {
             try {
                 val w = 1280
-                val h = 720
+                val h = w * p.height / p.width
                 val dur = if (inf.durationMs > 0) inf.durationMs else 180_000L
                 val scene = p.create(inf, st, Analysis.demo(), dur, w, h, true)
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
