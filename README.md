@@ -24,10 +24,12 @@ the owner pastes the build log and Claude fixes it.
 
 ## 2. Owner's hard rules (do not break)
 
-1. Audio is never changed. The song's compressed AAC samples are copied into the MP4 as they are. The song is
+1. Audio is never changed. The song's compressed samples are copied into the MP4 as they are. The song is
    decoded ONLY by `AudioAnalyzer`, to measure spectrum bars and VU levels. Never put decoded/re-encoded audio in the output.
-   Only AAC (.m4a) songs work with this method (Android's MP4 muxer cannot take MP3/FLAC/WAV/OGG untouched).
-   The app shows a clear message for other formats. Supporting MP3 would need an extra library or a re-encode, so ask the owner first.
+   AAC (.m4a) songs go through Android's `MediaMuxer` (wrapped as `AndroidMux`). MP3 songs go through our own small MP4 writer,
+   `Mp4Writer.kt`, because Android's muxer refuses MP3: the MP3 frames are copied in byte for byte and stored as MPEG audio
+   (esds object type 0x6B, or 0x69 for 24/22.05/16 kHz). FLAC, WAV and OGG are still not supported (clear message in the app).
+   Supporting them would need a re-encode, so ask the owner first.
 2. App UI is pure black (#000000), including status and navigation bars.
 3. Presets are horizontal 1920x1080, 30 fps by default. The global ratio chooser (1:1, 9:16, 16:9) was removed on purpose.
    A preset may still define its own size (`PresetDef.width/height`, even numbers). The owner asked for one square
@@ -49,7 +51,11 @@ the owner pastes the build log and Claude fixes it.
 - `DeckScene.kt`: preset "Deck" (cassette player, lyrics, spectrum, VU). Template for MOVING presets.
 - `CoverScene.kt`: the three cover-art presets (blurred sides, solid-colour sides, square cover only). Template for STATIC presets.
 - `AudioAnalyzer.kt`: `Analysis` (96 spectrum bars per frame, VU levels in dB per frame, 0 = scale centre), FFT, decoder.
-- `TagReader.kt`: embedded lyrics (MP3 ID3 USLT, M4A lyr atom).
+- `TagReader.kt`: embedded lyrics (MP3 ID3 USLT, M4A lyr atom) and the embedded cover picture (MP3 ID3 APIC, M4A covr atom),
+  read straight from the file with no size limit. The cover is read here first because Android's `MediaMetadataRetriever.embeddedPicture`
+  fails on huge covers (a 9 MB 3000x3000 JPEG); it is only the fallback now.
+- `Mp4Writer.kt`: `OutMux` (what the renderer needs from a muxer), `AndroidMux` (wraps MediaMuxer, for AAC) and `Mp4Writer`
+  (our own MP4 writer for MP3: H.264 video + MP3 audio, samples first, index (moov) at the end).
 - `VideoRenderer.kt`: the render pipeline (section 5). Only FPS (30) and the bitrate live here. Video size comes from the preset.
 - Build files: `.github/workflows/build.yml`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`,
   `app/build.gradle.kts`, `app/src/main/AndroidManifest.xml`. Debug-signed APK. minSdk 29. Gradle 8.9, AGP 8.5.2, Kotlin 1.9.24, Java 17.
@@ -126,7 +132,7 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 5. The ARGB to YUV420 colour conversion (BT.709, limited range, matching the colour tags on the video) is split
    into horizontal bands and run on 2-4 cores.
 6. The hardware H.264 encoder runs with `KEY_PRIORITY = 1` (not real-time, so full speed).
-7. The original compressed audio samples are copied into the MP4 interleaved with the video.
+7. The original compressed audio samples are copied into the MP4 interleaved with the video (through `AndroidMux` for AAC, `Mp4Writer` for MP3).
 
 ### Rules every Scene must follow (the pipeline depends on them)
 
@@ -150,7 +156,7 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 - Never run FFT or any audio analysis in a Scene. Read `Analysis`.
 - If a preset does not read `Analysis`, set `needsAnalysis = false` in its `PresetDef`.
 - Memory: every drawing thread holds one Scene plus one video-size bitmap (about 8 MB at 1080p). Keep each Scene's static bitmaps small.
-  The cover is capped at 1024x1024 by `squareCrop`. `largeHeap` is on in the manifest.
+  The cover is capped at 1080x1080 by `squareCrop`. `largeHeap` is on in the manifest.
 
 ### Not done yet (ideas, ordered by gain; measure first)
 
