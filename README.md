@@ -14,9 +14,8 @@ the owner pastes the build log and Claude fixes it.
 ## 1. FOR CLAUDE: how to answer this owner
 
 - Send COMPLETE files, never snippets. The owner replaces whole files (select all, paste).
-- Format of every code reply: `File 1`, `File 2`, ... with full code; then "Full file location 1..N";
-  then a short plain-language explanation of what changed. Say which files are new and which replace old ones.
-- Say honestly that nothing was compiled and any speed gain is a guess until the owner times it.
+- Format of every code reply: `File 1`, `File 2`,; then "Full file location 1..N";
+  then a short plain-language explanation of what changed. note never write code in the message code should stay in the file you will send . Say which files are new and which replace old ones.
 - Plain language, no jargon. The owner thinks in "what the screen looks like".
 - Presets are made from a description or a reference image the owner sends. Work "by eye" in the image's pixel
   coordinates, say the result is close but not literally pixel-identical, and ask for a screenshot of a rendered frame to fine-tune.
