@@ -72,10 +72,14 @@ object VideoRenderer {
         }
     }
 
+    /**
+     * [sideOverride] > 0 makes a square preset use that size (for example the cover's original 3000) instead of its own.
+     * Returns what was really made, for example "3000x3000 at 30 fps" (the phone's chip may force a smaller size or 30 fps).
+     */
     fun render(
         ctx: Context, audioUri: Uri, info: SongInfo, preset: PresetDef, style: Style,
-        outFile: File, onProgress: (String, Int) -> Unit
-    ) {
+        outFile: File, sideOverride: Int = 0, onProgress: (String, Int) -> Unit
+    ): String {
         val ex = MediaExtractor()
         var enc: MediaCodec? = null
         var muxer: OutMux? = null
@@ -126,16 +130,19 @@ object VideoRenderer {
             // 2. Pick the biggest size this phone's video chip can really do. The preset asks for its best
             //    (for example 4K at 60 fps); if the chip says no, we step down (same fps at half size, 30 fps, ...).
             //    The scene is built here too, so a broken preset fails immediately with a clear message.
-            val cands = ArrayList<IntArray>()
-            cands.add(intArrayOf(preset.width, preset.height, preset.fps))
+            val baseW = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.width
+            val baseH = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.height
+            val sizes = ArrayList<IntArray>()
+            sizes.add(intArrayOf(baseW, baseH))
             if (!preset.needsAnalysis) {
-                if (preset.fps > 30) cands.add(intArrayOf(preset.width, preset.height, 30))
-                if (maxOf(preset.width, preset.height) > 1920) {
-                    val hw = (preset.width / 2) and 1.inv()
-                    val hh = (preset.height / 2) and 1.inv()
-                    cands.add(intArrayOf(hw, hh, preset.fps))
-                    if (preset.fps > 30) cands.add(intArrayOf(hw, hh, 30))
-                }
+                if (baseW == baseH && baseW > 2160) sizes.add(intArrayOf(2160, 2160))
+                val ls = sizes[sizes.size - 1]
+                if (maxOf(ls[0], ls[1]) > 1920) sizes.add(intArrayOf((ls[0] / 2) and 1.inv(), (ls[1] / 2) and 1.inv()))
+            }
+            val cands = ArrayList<IntArray>()
+            for (sz in sizes) {
+                cands.add(intArrayOf(sz[0], sz[1], preset.fps))
+                if (preset.fps > 30 && !preset.needsAnalysis) cands.add(intArrayOf(sz[0], sz[1], 30))
             }
             var vw = 0
             var vh = 0
@@ -365,6 +372,7 @@ object VideoRenderer {
 
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
+            return "${vw}x$vh at $fps fps"
         } finally {
             for (t in drawers) { try { t.interrupt() } catch (_: Throwable) {} }
             try { pool?.shutdownNow() } catch (_: Throwable) {}
