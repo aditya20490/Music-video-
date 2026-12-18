@@ -217,7 +217,13 @@ object VideoRenderer {
             fun pumpAudio(limitUs: Long) {
                 while (!audioDone) {
                     val t = ex.sampleTime
-                    if (t < 0) { audioDone = true; break }
+                    if (t == -1L) { audioDone = true; break }   // -1 = no more samples
+                    if (t < 0) {
+                        // Some m4a files start with a silent "priming" block that the file's edit list says to skip.
+                        // Android gives it a NEGATIVE time. Skip that block; do NOT treat it as the end of the song.
+                        ex.advance()
+                        continue
+                    }
                     if (t > limitUs) break
                     abuf.clear()
                     val n = ex.readSampleData(abuf, 0)
