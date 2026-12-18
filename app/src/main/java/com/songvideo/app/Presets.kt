@@ -21,6 +21,9 @@ data class Style(
  * usesLyrics   show the "lyrics found / not found" line
  * needsAnalysis  false = skip the spectrum/VU measuring of the song (saves time)
  * width/height   video size (default 1920x1080, must be even numbers)
+ * fps          frames per second (default 30). Still-picture presets use 60: it costs nothing, because the
+ *              renderer encodes only a short piece and copies it. If the phone's chip cannot do the requested
+ *              size / fps, the renderer steps down by itself (same fps at half size, then 30 fps).
  */
 class PresetDef(
     val id: String,
@@ -32,6 +35,7 @@ class PresetDef(
     val needsAnalysis: Boolean = true,
     val width: Int = 1920,
     val height: Int = 1080,
+    val fps: Int = 30,
     val create: (SongInfo, Style, Analysis, Long, Int, Int, Boolean) -> Scene
 )
 
@@ -59,17 +63,19 @@ val PRESETS = listOf(
 
     PresetDef(
         "blur", "Cover + blurred sides", plain(0xFF000000.toInt()),
-        roles = emptySet(), usesFont = false, usesLyrics = false, needsAnalysis = false
+        roles = emptySet(), usesFont = false, usesLyrics = false, needsAnalysis = false,
+        width = 3840, height = 2160, fps = 60
     ) { info, st, _, _, w, h, _ -> CoverScene(info, st, w, h, CoverMode.BLUR_SIDES) },
 
     PresetDef(
         "square", "Square cover only (1:1)", plain(0xFF000000.toInt()),
         roles = emptySet(), usesFont = false, usesLyrics = false, needsAnalysis = false,
-        width = 1080, height = 1080
+        width = 2160, height = 2160, fps = 60
     ) { info, st, _, _, w, h, _ -> CoverScene(info, st, w, h, CoverMode.FULL) },
 
     PresetDef(
         "solid", "Cover + solid colour sides", plain(0xFF101010.toInt()),
-        roles = setOf("bg"), usesFont = false, usesLyrics = false, needsAnalysis = false
+        roles = setOf("bg"), usesFont = false, usesLyrics = false, needsAnalysis = false,
+        width = 3840, height = 2160, fps = 60
     ) { info, st, _, _, w, h, _ -> CoverScene(info, st, w, h, CoverMode.SOLID_SIDES) }
 )
