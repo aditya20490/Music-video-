@@ -372,7 +372,7 @@ class MainActivity : Activity() {
                 useOriginal = true
                 onDone()
             })
-            box.addView(tv("Biggest and sharpest. Some phones make it at a lower fps (25) because of the video chip. For a still picture it looks the same.", 12, grey).apply {
+            box.addView(tv("Biggest and sharpest. If the phone's H.264 chip is too small, it uses H.265 (needs a newer player). Some phones make it at a lower fps because of the chip. For a still picture it looks the same.", 12, grey).apply {
                 setPadding(dp(8), 0, dp(8), dp(8))
             })
         } else {
