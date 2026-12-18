@@ -130,39 +130,53 @@ object VideoRenderer {
             // 2. Pick the biggest size this phone's video chip can really do. The preset asks for its best
             //    (for example 4K at 60 fps); if the chip says no, we step down (same fps at half size, 30 fps, ...).
             //    The scene is built here too, so a broken preset fails immediately with a clear message.
-            val baseW = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.width
-            val baseH = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.height
+            val baseW0 = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.width
+            val baseH0 = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.height
+            // What this phone's video chip can really do (sizes, steps, frames per second).
+            val chip = chipVideoCaps()
+            fun fit(v: Int, step: Int): Int = if (step > 1) v - v % step else v
+            val baseW = fit(baseW0, chip?.widthAlignment ?: 2)
+            val baseH = fit(baseH0, chip?.heightAlignment ?: 2)
             val sizes = ArrayList<IntArray>()
             sizes.add(intArrayOf(baseW, baseH))
             if (!preset.needsAnalysis) {
                 if (baseW == baseH && baseW > 2160) sizes.add(intArrayOf(2160, 2160))
                 val ls = sizes[sizes.size - 1]
-                if (maxOf(ls[0], ls[1]) > 1920) sizes.add(intArrayOf((ls[0] / 2) and 1.inv(), (ls[1] / 2) and 1.inv()))
+                if (maxOf(ls[0], ls[1]) > 1920) {
+                    sizes.add(intArrayOf(fit((ls[0] / 2) and 1.inv(), chip?.widthAlignment ?: 2), fit((ls[1] / 2) and 1.inv(), chip?.heightAlignment ?: 2)))
+                }
             }
+            // For a still picture a lower fps looks exactly the same, so we keep the BIGGEST size and lower the fps first.
+            val fpsLadder = if (preset.needsAnalysis) listOf(preset.fps)
+            else listOf(preset.fps, 30, 25, 24, 20, 15).filter { it <= preset.fps }.distinct()
             val cands = ArrayList<IntArray>()
-            for (sz in sizes) {
-                cands.add(intArrayOf(sz[0], sz[1], preset.fps))
-                if (preset.fps > 30 && !preset.needsAnalysis) cands.add(intArrayOf(sz[0], sz[1], 30))
-            }
+            for (sz in sizes) for (f in fpsLadder) cands.add(intArrayOf(sz[0], sz[1], f))
+
             var vw = 0
             var vh = 0
             var fps = preset.fps
             var scene: Scene? = null
             var analysis: Analysis? = null
             var failure: Throwable? = null
+            val whyBySize = HashMap<String, String>()   // last reason the chip gave for each size, for the final message
             for ((ci, c) in cands.withIndex()) {
                 val cw = c[0]
                 val ch = c[1]
                 val cf = c[2]
+                if (ci < cands.size - 1) {
+                    val why = probe(chip, cw, ch, cf)
+                    if (why != null) { whyBySize["${cw}x$ch"] = why; continue }
+                }
                 try {
                     val an = measured ?: Analysis.flat(framesAt(cf), cf)
                     val s = preset.create(info, style, an, durMs, cw, ch, stereo)
-                    val e0 = openEncoder(cw, ch, cf, s.isStatic, ci < cands.size - 1)
+                    val e0 = openEncoder(cw, ch, cf, s.isStatic, false)
                     scene = s; enc = e0; analysis = an
                     vw = cw; vh = ch; fps = cf
                     break
                 } catch (t: Throwable) {
                     failure = t
+                    whyBySize["${cw}x$ch"] = t.message ?: t.javaClass.simpleName
                 }
             }
             val e = enc ?: throw (failure ?: IllegalStateException("The video encoder could not start"))
@@ -372,7 +386,9 @@ object VideoRenderer {
 
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
-            return "${vw}x$vh at $fps fps"
+            val got = "${vw}x$vh at $fps fps"
+            return if (vw == baseW && vh == baseH) got
+            else "$got\n${baseW}x$baseH was not possible: ${whyBySize["${baseW}x$baseH"] ?: "the video chip refused it"}"
         } finally {
             for (t in drawers) { try { t.interrupt() } catch (_: Throwable) {} }
             try { pool?.shutdownNow() } catch (_: Throwable) {}
@@ -381,6 +397,34 @@ object VideoRenderer {
             try { if (started) muxer?.stop() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
             try { ex.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /** The H.264 chip's abilities (sizes, steps, frames per second), or null if the phone will not tell. */
+    private fun chipVideoCaps(): MediaCodecInfo.VideoCapabilities? {
+        var c: MediaCodec? = null
+        return try {
+            c = MediaCodec.createEncoderByType("video/avc")
+            c.codecInfo.getCapabilitiesForType("video/avc").videoCapabilities
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { c?.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /** null = the chip says yes. Otherwise a short plain reason why this size / fps cannot be made. */
+    private fun probe(vc: MediaCodecInfo.VideoCapabilities?, w: Int, h: Int, fps: Int): String? {
+        if (vc == null) return null
+        return try {
+            if (!vc.isSizeSupported(w, h)) {
+                "the chip's biggest picture is ${vc.supportedWidths.upper} wide x ${vc.supportedHeights.upper} high (sizes in steps of ${vc.widthAlignment} x ${vc.heightAlignment})"
+            } else if (!vc.areSizeAndRateSupported(w, h, fps.toDouble())) {
+                val mx = try { vc.getSupportedFrameRatesFor(w, h).upper.toInt() } catch (_: Throwable) { 0 }
+                "the chip can do at most $mx frames per second at that size"
+            } else null
+        } catch (_: Throwable) {
+            null
         }
     }
 
