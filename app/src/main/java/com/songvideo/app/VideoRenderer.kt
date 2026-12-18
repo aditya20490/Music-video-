@@ -16,11 +16,18 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 
 object VideoRenderer {
-    private const val FPS = 30
+    // ---- Knobs (change here only) ------------------------------------------------------------
+    // Still pictures (cover presets): one short piece of video is encoded, then copied over and over.
+    private const val STILL_GOP_SECONDS = 2          // length of the piece that gets copied (also the keyframe distance)
+    private const val STILL_BITS_PER_PIXEL = 3.0     // quality of a still video: bitrate = width x height x this (higher = crisper, bigger file)
+    private const val MOVING_BITRATE = 10_000_000    // moving presets (Deck)
 
     // Audio types that can go into the MP4 untouched. AAC etc. go through Android's muxer,
     // MP3 ("audio/mpeg") goes through our own writer (Mp4Writer.kt), because Android's muxer refuses MP3.
     private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb", "audio/mpeg")
+
+    /** One encoded video sample, kept in memory so it can be written many times. */
+    private class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int)
 
     /** Drawing threads drop finished frames here (by frame number); the encoder loop picks them up in order. */
     private class Handoff {
@@ -69,8 +76,6 @@ object VideoRenderer {
         ctx: Context, audioUri: Uri, info: SongInfo, preset: PresetDef, style: Style,
         outFile: File, onProgress: (String, Int) -> Unit
     ) {
-        val vw = preset.width
-        val vh = preset.height
         val ex = MediaExtractor()
         var enc: MediaCodec? = null
         var muxer: OutMux? = null
@@ -98,29 +103,66 @@ object VideoRenderer {
             else info.durationMs * 1000L
             require(durationUs > 0) { "Could not read the song length" }
             val stereo = aFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) && aFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) >= 2
-            val total = (durationUs * FPS / 1_000_000L).toInt().coerceAtLeast(1)
             val durMs = durationUs / 1000
+            fun framesAt(f: Int): Int = (durationUs * f / 1_000_000L).toInt().coerceAtLeast(1)
 
             // 1. Measure the song (spectrum + VU), only if the preset uses it.
             //    Never touches the audio that goes into the video.
             var note = ""
-            val analysis: Analysis
+            var measured: Analysis? = null
             if (preset.needsAnalysis) {
                 onProgress("Analyzing audio", 0)
-                analysis = try {
-                    AudioAnalyzer.analyze(ctx, audioUri, FPS, total) { p -> onProgress("Analyzing audio", p * 15 / 100) }
+                val tot = framesAt(preset.fps)
+                measured = try {
+                    AudioAnalyzer.analyze(ctx, audioUri, preset.fps, tot) { p -> onProgress("Analyzing audio", p * 15 / 100) }
                 } catch (_: Throwable) {
                     note = " (spectrum stays flat: could not read the audio)"
-                    Analysis.flat(total, FPS)
+                    Analysis.flat(tot, preset.fps)
                 }
             } else {
-                analysis = Analysis.flat(total, FPS)
                 onProgress("Preparing", 15)
             }
 
-            // 2. First scene is built here so a broken preset fails immediately with a clear message.
-            val scene = preset.create(info, style, analysis, durMs, vw, vh, stereo)
-            val isStatic = scene.isStatic
+            // 2. Pick the biggest size this phone's video chip can really do. The preset asks for its best
+            //    (for example 4K at 60 fps); if the chip says no, we step down (same fps at half size, 30 fps, ...).
+            //    The scene is built here too, so a broken preset fails immediately with a clear message.
+            val cands = ArrayList<IntArray>()
+            cands.add(intArrayOf(preset.width, preset.height, preset.fps))
+            if (!preset.needsAnalysis) {
+                if (preset.fps > 30) cands.add(intArrayOf(preset.width, preset.height, 30))
+                if (maxOf(preset.width, preset.height) > 1920) {
+                    val hw = (preset.width / 2) and 1.inv()
+                    val hh = (preset.height / 2) and 1.inv()
+                    cands.add(intArrayOf(hw, hh, preset.fps))
+                    if (preset.fps > 30) cands.add(intArrayOf(hw, hh, 30))
+                }
+            }
+            var vw = 0
+            var vh = 0
+            var fps = preset.fps
+            var scene: Scene? = null
+            var analysis: Analysis? = null
+            var failure: Throwable? = null
+            for ((ci, c) in cands.withIndex()) {
+                val cw = c[0]
+                val ch = c[1]
+                val cf = c[2]
+                try {
+                    val an = measured ?: Analysis.flat(framesAt(cf), cf)
+                    val s = preset.create(info, style, an, durMs, cw, ch, stereo)
+                    val e0 = openEncoder(cw, ch, cf, s.isStatic, ci < cands.size - 1)
+                    scene = s; enc = e0; analysis = an
+                    vw = cw; vh = ch; fps = cf
+                    break
+                } catch (t: Throwable) {
+                    failure = t
+                }
+            }
+            val e = enc ?: throw (failure ?: IllegalStateException("The video encoder could not start"))
+            val sceneOk = scene!!
+            val an = analysis!!
+            val isStatic = sceneOk.isStatic
+            val total = framesAt(fps)
 
             // 3. Muxer + audio track (original compressed samples, no decode / re-encode)
             if (outFile.exists()) outFile.delete()
@@ -149,121 +191,175 @@ object VideoRenderer {
                 }
             }
 
-            // 4. Video encoder
-            val fmt = MediaFormat.createVideoFormat("video/avc", vw, vh)
-            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            fmt.setInteger(MediaFormat.KEY_BIT_RATE, 10_000_000)
-            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
-            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, if (isStatic) 2 else 1)
-            fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-            fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            fmt.setInteger(MediaFormat.KEY_PRIORITY, 1) // 1 = "not real-time": the chip may work at full speed
-            val e = MediaCodec.createEncoderByType("video/avc")
-            enc = e
-            if (isStatic) {
-                // A still picture does not need a constant bitrate: ask for variable (smaller file) if the chip supports it.
-                try {
-                    val caps = e.codecInfo.getCapabilitiesForType("video/avc").encoderCapabilities
-                    if (caps != null && caps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)) {
-                        fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            e.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            e.start()
-
-            // 5a. Static preset: the frame is drawn and converted ONCE, then simply copied into every video frame.
-            val staticYuv: Array<ByteArray>? = if (isStatic) buildStatic(scene, vw, vh) else null
-
-            // 5b. Moving preset: several drawing threads, each with its own Scene, draw different frames at the same time.
-            //     Colour conversion is split over several cores. The encoder loop below takes frames in order.
             val cores = Runtime.getRuntime().availableProcessors()
             val nConv = cores.coerceIn(2, 4)
-            val nDraw = if (isStatic) 0 else ((cores - 2) / 2).coerceIn(1, 3)
             val workers = Executors.newFixedThreadPool(nConv)
             pool = workers
-            val rows = Array(nConv) { ByteArray(vw) }
-            val poolSize = if (nDraw == 0) 0 else nDraw + 3
-            val free = ArrayBlockingQueue<IntArray>(maxOf(1, poolSize))
-            repeat(poolSize) { free.put(IntArray(vw * vh)) }
-            val hand = Handoff()
-            val nextIdx = AtomicInteger(0)
+            val bi = MediaCodec.BufferInfo()
 
-            for (d in 0 until nDraw) {
-                val firstScene = if (d == 0) scene else null
-                val th = Thread {
-                    try {
-                        val sc = firstScene ?: preset.create(info, style, analysis, durMs, vw, vh, stereo)
-                        val bmp = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888)
-                        val canvas = Canvas(bmp)
-                        while (true) {
-                            // Take a buffer BEFORE claiming a frame number. This ordering makes a deadlock impossible.
-                            val px = free.take()
-                            val f = nextIdx.getAndIncrement()
-                            if (f >= total) { free.offer(px); break }
-                            sc.draw(canvas, (f * 1_000_000L / FPS) / 1000)
-                            bmp.getPixels(px, 0, vw, 0, 0, vw, vh)
-                            hand.put(f, px)
+            if (isStatic) {
+                // ---------------------------------------------------------------------------------
+                // STILL PICTURE. The frame is drawn and converted once. The encoder makes just ONE short
+                // piece of video (STILL_GOP_SECONDS long, starting with a full keyframe). That piece is
+                // then written into the file again and again until the song ends. Every piece starts
+                // with its own keyframe, so the result is a normal video, and the encoder only works
+                // for 2 seconds of picture instead of the whole song.
+                // ---------------------------------------------------------------------------------
+                onProgress("Preparing picture$note", 15)
+                val yuv = buildStatic(sceneOk, vw, vh)
+                val gopFrames = fps * STILL_GOP_SECONDS
+                val gop = ArrayList<Sample>()
+                var vFormat: MediaFormat? = null
+                var fed = 0
+                var inputDone = false
+                var outDone = false
+                while (!outDone) {
+                    if (!inputDone) {
+                        val ii = e.dequeueInputBuffer(10_000)
+                        if (ii >= 0) {
+                            if (fed >= gopFrames) {
+                                e.queueInputBuffer(ii, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                copyCached(workers, nConv, e.getInputImage(ii)!!, yuv, vw, vh)
+                                e.queueInputBuffer(ii, 0, vw * vh * 3 / 2, fed * 1_000_000L / fps, 0)
+                                fed++
+                                if (fed % 10 == 0) onProgress("Rendering$note", 15 + fed * 25 / gopFrames)
+                            }
                         }
-                    } catch (t: Throwable) {
-                        hand.fail(t)
+                    }
+                    while (true) {
+                        val oi = e.dequeueOutputBuffer(bi, if (inputDone) 10_000L else 0L)
+                        if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                        if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            vFormat = e.outputFormat
+                            continue
+                        }
+                        if (oi < 0) continue
+                        if (bi.size > 0 && (bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            val buf = e.getOutputBuffer(oi)!!
+                            buf.position(bi.offset)
+                            buf.limit(bi.offset + bi.size)
+                            val arr = ByteArray(bi.size)
+                            buf.get(arr)
+                            gop.add(Sample(arr, bi.presentationTimeUs, bi.flags))
+                        }
+                        e.releaseOutputBuffer(oi, false)
+                        if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { outDone = true; break }
                     }
                 }
-                th.isDaemon = true
-                drawers.add(th)
-                th.start()
-            }
+                val vf = vFormat ?: throw IllegalStateException("The video encoder gave no output format")
+                if (gop.isEmpty()) throw IllegalStateException("The video encoder gave no picture")
 
-            val bi = MediaCodec.BufferInfo()
-            var fed = 0
-            var inputDone = false
-            var outDone = false
-            var vTrack = -1
+                val vTrack = m.addTrack(vf)
+                m.start()
+                started = true
 
-            while (!outDone) {
-                if (!inputDone) {
-                    val ii = e.dequeueInputBuffer(10_000)
-                    if (ii >= 0) {
-                        if (fed >= total) {
-                            e.queueInputBuffer(ii, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            val tUs = fed * 1_000_000L / FPS
-                            if (staticYuv != null) {
-                                copyCached(e.getInputImage(ii)!!, staticYuv, vw, vh)
+                val gopUs = STILL_GOP_SECONDS * 1_000_000L
+                var ordered = true
+                for (k in 1 until gop.size) if (gop[k].ptsUs <= gop[k - 1].ptsUs) ordered = false
+                var biggest = 0
+                for (s in gop) if (s.data.size > biggest) biggest = s.data.size
+                val vbuf = ByteBuffer.allocate(biggest)
+                val reps = ((durationUs + gopUs - 1) / gopUs).toInt().coerceAtLeast(1)
+                for (g in 0 until reps) {
+                    val base = g * gopUs
+                    for ((k, s) in gop.withIndex()) {
+                        val pts = base + s.ptsUs
+                        if (ordered && pts >= durationUs) break
+                        vbuf.clear()
+                        vbuf.put(s.data)
+                        vbuf.flip()
+                        val flags = if (k == 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else s.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        bi.set(0, s.data.size, pts, flags)
+                        m.writeSampleData(vTrack, vbuf, bi)
+                        pumpAudio(pts)
+                    }
+                    if (g % 4 == 0) onProgress("Rendering$note", 40 + g * 59 / reps)
+                }
+            } else {
+                // ---------------------------------------------------------------------------------
+                // MOVING PRESET. Several drawing threads, each with its own Scene, draw different frames at
+                // the same time. Colour conversion is split over several cores. The encoder loop below
+                // takes the frames strictly in order.
+                // ---------------------------------------------------------------------------------
+                val nDraw = ((cores - 2) / 2).coerceIn(1, 3)
+                val rows = Array(nConv) { ByteArray(vw) }
+                val poolSize = nDraw + 3
+                val free = ArrayBlockingQueue<IntArray>(maxOf(1, poolSize))
+                repeat(poolSize) { free.put(IntArray(vw * vh)) }
+                val hand = Handoff()
+                val nextIdx = AtomicInteger(0)
+
+                for (d in 0 until nDraw) {
+                    val firstScene = if (d == 0) sceneOk else null
+                    val th = Thread {
+                        try {
+                            val sc = firstScene ?: preset.create(info, style, an, durMs, vw, vh, stereo)
+                            val bmp = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888)
+                            val canvas = Canvas(bmp)
+                            while (true) {
+                                // Take a buffer BEFORE claiming a frame number. This ordering makes a deadlock impossible.
+                                val px = free.take()
+                                val f = nextIdx.getAndIncrement()
+                                if (f >= total) { free.offer(px); break }
+                                sc.draw(canvas, (f * 1_000_000L / fps) / 1000)
+                                bmp.getPixels(px, 0, vw, 0, 0, vw, vh)
+                                hand.put(f, px)
+                            }
+                        } catch (t: Throwable) {
+                            hand.fail(t)
+                        }
+                    }
+                    th.isDaemon = true
+                    drawers.add(th)
+                    th.start()
+                }
+
+                var fed = 0
+                var inputDone = false
+                var outDone = false
+                var vTrack = -1
+
+                while (!outDone) {
+                    if (!inputDone) {
+                        val ii = e.dequeueInputBuffer(10_000)
+                        if (ii >= 0) {
+                            if (fed >= total) {
+                                e.queueInputBuffer(ii, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
                             } else {
+                                val tUs = fed * 1_000_000L / fps
                                 val px = hand.take(fed)
                                 convert(workers, nConv, rows, e.getInputImage(ii)!!, px, vw, vh)
                                 free.offer(px)
+                                e.queueInputBuffer(ii, 0, vw * vh * 3 / 2, tUs, 0)
+                                fed++
+                                if (fed % 15 == 0) onProgress("Rendering$note", 15 + fed * 84 / total)
+                                if (started) pumpAudio(tUs)
                             }
-                            e.queueInputBuffer(ii, 0, vw * vh * 3 / 2, tUs, 0)
-                            fed++
-                            if (fed % 15 == 0) onProgress("Rendering$note", 15 + fed * 84 / total)
-                            if (started) pumpAudio(tUs)
                         }
                     }
-                }
-                while (true) {
-                    val oi = e.dequeueOutputBuffer(bi, if (inputDone) 10_000L else 0L)
-                    if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
-                    if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        vTrack = m.addTrack(e.outputFormat)
-                        m.start()
-                        started = true
-                        continue
+                    while (true) {
+                        val oi = e.dequeueOutputBuffer(bi, if (inputDone) 10_000L else 0L)
+                        if (oi == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                        if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            vTrack = m.addTrack(e.outputFormat)
+                            m.start()
+                            started = true
+                            continue
+                        }
+                        if (oi < 0) continue
+                        val buf = e.getOutputBuffer(oi)!!
+                        if (bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) bi.size = 0
+                        if (bi.size > 0 && started) {
+                            buf.position(bi.offset)
+                            buf.limit(bi.offset + bi.size)
+                            m.writeSampleData(vTrack, buf, bi)
+                        }
+                        e.releaseOutputBuffer(oi, false)
+                        if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { outDone = true; break }
                     }
-                    if (oi < 0) continue
-                    val buf = e.getOutputBuffer(oi)!!
-                    if (bi.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) bi.size = 0
-                    if (bi.size > 0 && started) {
-                        buf.position(bi.offset)
-                        buf.limit(bi.offset + bi.size)
-                        m.writeSampleData(vTrack, buf, bi)
-                    }
-                    e.releaseOutputBuffer(oi, false)
-                    if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { outDone = true; break }
                 }
             }
 
@@ -277,6 +373,72 @@ object VideoRenderer {
             try { if (started) muxer?.stop() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
             try { ex.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /**
+     * Starts the H.264 encoder for this size. For still pictures it asks for the best quality the chip offers
+     * (High profile, variable bitrate, no B-frames) and quietly falls back to plainer settings if the chip refuses.
+     * [strict] = true: if the chip says it cannot do this size / fps, give up at once so the caller can try a smaller one.
+     */
+    private fun openEncoder(w: Int, h: Int, fps: Int, still: Boolean, strict: Boolean): MediaCodec {
+        val e = MediaCodec.createEncoderByType("video/avc")
+        var ok = false
+        try {
+            val caps = e.codecInfo.getCapabilitiesForType("video/avc")
+            val vc = caps.videoCapabilities
+            if (strict && vc != null) {
+                if (!vc.isSizeSupported(w, h)) throw IllegalStateException("This phone's video chip cannot make ${w}x$h")
+                if (!vc.areSizeAndRateSupported(w, h, fps.toDouble())) throw IllegalStateException("This phone's video chip cannot make ${w}x$h at $fps fps")
+            }
+            var bitrate = if (still) (w.toDouble() * h * STILL_BITS_PER_PIXEL).toLong() else MOVING_BITRATE.toLong()
+            if (vc != null) bitrate = bitrate.coerceIn(vc.bitrateRange.lower.toLong(), vc.bitrateRange.upper.toLong())
+            val vbrOk = try {
+                caps.encoderCapabilities?.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) == true
+            } catch (_: Throwable) {
+                false
+            }
+            var highLevel = -1
+            for (pl in caps.profileLevels) {
+                if (pl.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh && pl.level > highLevel) highLevel = pl.level
+            }
+
+            // attempts: (use High profile, use variable bitrate)
+            val attempts = if (still) listOf(Pair(true, true), Pair(false, true), Pair(false, false)) else listOf(Pair(false, false))
+            var last: Throwable? = null
+            for ((useHigh, useVbr) in attempts) {
+                if (useHigh && highLevel < 0) continue
+                if (useVbr && !vbrOk) continue
+                try {
+                    val fmt = MediaFormat.createVideoFormat("video/avc", w, h)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                    fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate.toInt())
+                    fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, if (still) STILL_GOP_SECONDS else 1)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 1) // 1 = "not real-time": the chip may work at full speed
+                    if (still) {
+                        fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // frames stay in order, so the piece can be copied safely
+                        if (useVbr) fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                        if (useHigh) {
+                            fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                            fmt.setInteger(MediaFormat.KEY_LEVEL, highLevel)
+                        }
+                    }
+                    e.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    e.start()
+                    ok = true
+                    return e
+                } catch (t: Throwable) {
+                    last = t
+                    try { e.reset() } catch (_: Throwable) {}
+                }
+            }
+            throw (last ?: IllegalStateException("The video encoder refused every setting"))
+        } finally {
+            if (!ok) { try { e.release() } catch (_: Throwable) {} }
         }
     }
 
@@ -297,10 +459,10 @@ object VideoRenderer {
         return arrayOf(ya, ua, va)
     }
 
-    /** Copies the ready-made planes into one encoder input frame (a plain copy, no colour maths). */
-    private fun copyCached(img: Image, yuv: Array<ByteArray>, w: Int, h: Int) {
+    /** Copies the ready-made planes into one encoder input frame (a plain copy, no colour maths), chroma split over several cores. */
+    private fun copyCached(pool: ExecutorService, n: Int, img: Image, yuv: Array<ByteArray>, w: Int, h: Int) {
         val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
-        val yb = yP.buffer; val ub = uP.buffer; val vb = vP.buffer
+        val yb = yP.buffer
         val ya = yuv[0]; val ua = yuv[1]; val va = yuv[2]
         if (yP.pixelStride == 1) {
             if (yP.rowStride == w) {
@@ -317,12 +479,31 @@ object VideoRenderer {
         }
         val cw = w / 2
         val ch = h / 2
-        for (j in 0 until ch) {
-            for (i in 0 until cw) {
-                ub.put(j * uP.rowStride + i * uP.pixelStride, ua[j * cw + i])
-                vb.put(j * vP.rowStride + i * vP.pixelStride, va[j * cw + i])
-            }
+        val uRs = uP.rowStride; val uPs = uP.pixelStride
+        val vRs = vP.rowStride; val vPs = vP.pixelStride
+        val tasks = ArrayList<Callable<Unit>>(n)
+        for (b in 0 until n) {
+            val j0 = ch * b / n
+            val j1 = ch * (b + 1) / n
+            val ub = uP.buffer.duplicate()
+            val vb = vP.buffer.duplicate()
+            tasks.add(Callable<Unit> {
+                for (j in j0 until j1) {
+                    if (uPs == 1 && vPs == 1) {
+                        ub.position(j * uRs)
+                        ub.put(ua, j * cw, cw)
+                        vb.position(j * vRs)
+                        vb.put(va, j * cw, cw)
+                    } else {
+                        for (i in 0 until cw) {
+                            ub.put(j * uRs + i * uPs, ua[j * cw + i])
+                            vb.put(j * vRs + i * vPs, va[j * cw + i])
+                        }
+                    }
+                }
+            })
         }
+        for (f in pool.invokeAll(tasks)) f.get()
     }
 
     /** Splits the frame into horizontal bands and converts them on several cores at once. */
