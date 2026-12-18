@@ -49,7 +49,8 @@ object LyricParser {
     }
 }
 
-fun squareCrop(src: Bitmap?): Bitmap {
+/** Centre square of the cover, shrunk only if it is bigger than maxSide (Deck keeps the old 1080; cover presets ask for more). */
+fun squareCrop(src: Bitmap?, maxSide: Int = 1080): Bitmap {
     if (src == null) {
         val b = Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888)
         val c = Canvas(b)
@@ -63,7 +64,7 @@ fun squareCrop(src: Bitmap?): Bitmap {
     }
     val s = minOf(src.width, src.height)
     var out = Bitmap.createBitmap(src, (src.width - s) / 2, (src.height - s) / 2, s, s)
-    if (s > 1080) out = Bitmap.createScaledBitmap(out, 1080, 1080, true)
+    if (s > maxSide) out = Bitmap.createScaledBitmap(out, maxSide, maxSide, true)
     return out
 }
 
