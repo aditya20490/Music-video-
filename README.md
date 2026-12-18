@@ -186,6 +186,10 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 
 ## 5b. Quality notes (owner compared with CapCut)
 
+- Audio copy bug fixed: an m4a with an edit list (for example "Sicko Mode (edited)") starts with a silent priming sample that
+  `MediaExtractor` reports with a NEGATIVE time. Only `-1` means end of audio. Negative times are skipped, never treated as the end.
+  (Symptom was a video with no sound at all.)
+
 - The owner's phone H.264 chip reports a biggest picture of 3840 wide x 2176 high, so 3000x3000 is impossible in H.264 there. (The
   983,040 macroblocks/s speed limit explains why 2160 is 30 fps, not why 3000 fails: my earlier guess about that was wrong.)
   Fallback chain for the "Original cover" option: H.264 at the asked size, then H.265 (HEVC) at the asked size (`Cand` list in
