@@ -26,6 +26,12 @@ object VideoRenderer {
     // MP3 ("audio/mpeg") goes through our own writer (Mp4Writer.kt), because Android's muxer refuses MP3.
     private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/3gpp", "audio/amr-wb", "audio/mpeg")
 
+    private const val AVC = "video/avc"
+    private const val HEVC = "video/hevc"
+
+    /** One way to make the video: which codec, which size, which fps. */
+    private class Cand(val mime: String, val w: Int, val h: Int, val fps: Int)
+
     /** One encoded video sample, kept in memory so it can be written many times. */
     private class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int)
 
@@ -132,14 +138,21 @@ object VideoRenderer {
             //    The scene is built here too, so a broken preset fails immediately with a clear message.
             val baseW0 = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.width
             val baseH0 = if (sideOverride > 0 && preset.width == preset.height) sideOverride else preset.height
-            // What this phone's video chip can really do (sizes, steps, frames per second).
-            val chip = chipVideoCaps()
+            // What this phone's video chips can really do (sizes, steps, frames per second).
+            val chip = chipVideoCaps(AVC)
+            // H.265 is only tried when the person asked for a custom size (the "Original cover" option) and H.264 cannot do it.
+            val chipH = if (sideOverride > 0) chipVideoCaps(HEVC) else null
             fun fit(v: Int, step: Int): Int = if (step > 1) v - v % step else v
             val baseW = fit(baseW0, chip?.widthAlignment ?: 2)
             val baseH = fit(baseH0, chip?.heightAlignment ?: 2)
             val sizes = ArrayList<IntArray>()
             sizes.add(intArrayOf(baseW, baseH))
             if (!preset.needsAnalysis) {
+                // the biggest square this chip's H.264 can do (for example 2176), then 2160, then half
+                val chipSq = minOf(chip?.supportedWidths?.upper ?: 0, chip?.supportedHeights?.upper ?: 0)
+                if (baseW == baseH && chipSq > 2160 && chipSq < baseW) {
+                    sizes.add(intArrayOf(fit(chipSq, chip?.widthAlignment ?: 2), fit(chipSq, chip?.heightAlignment ?: 2)))
+                }
                 if (baseW == baseH && baseW > 2160) sizes.add(intArrayOf(2160, 2160))
                 val ls = sizes[sizes.size - 1]
                 if (maxOf(ls[0], ls[1]) > 1920) {
@@ -149,34 +162,38 @@ object VideoRenderer {
             // For a still picture a lower fps looks exactly the same, so we keep the BIGGEST size and lower the fps first.
             val fpsLadder = if (preset.needsAnalysis) listOf(preset.fps)
             else listOf(preset.fps, 30, 25, 24, 20, 15).filter { it <= preset.fps }.distinct()
-            val cands = ArrayList<IntArray>()
-            for (sz in sizes) for (f in fpsLadder) cands.add(intArrayOf(sz[0], sz[1], f))
+            val hbW = fit(baseW0, chipH?.widthAlignment ?: 2)
+            val hbH = fit(baseH0, chipH?.heightAlignment ?: 2)
+            val cands = ArrayList<Cand>()
+            for ((si, sz) in sizes.withIndex()) {
+                for (f in fpsLadder) cands.add(Cand(AVC, sz[0], sz[1], f))
+                if (si == 0 && chipH != null) for (f in fpsLadder) cands.add(Cand(HEVC, hbW, hbH, f))
+            }
 
             var vw = 0
             var vh = 0
             var fps = preset.fps
+            var usedMime = AVC
             var scene: Scene? = null
             var analysis: Analysis? = null
             var failure: Throwable? = null
-            val whyBySize = HashMap<String, String>()   // last reason the chip gave for each size, for the final message
+            val why = HashMap<String, String>()   // last reason the chip gave for each codec + size, for the final message
             for ((ci, c) in cands.withIndex()) {
-                val cw = c[0]
-                val ch = c[1]
-                val cf = c[2]
+                val key = "${c.mime} ${c.w}x${c.h}"
                 if (ci < cands.size - 1) {
-                    val why = probe(chip, cw, ch, cf)
-                    if (why != null) { whyBySize["${cw}x$ch"] = why; continue }
+                    val r = probe(if (c.mime == HEVC) chipH else chip, c.w, c.h, c.fps)
+                    if (r != null) { why[key] = r; continue }
                 }
                 try {
-                    val an = measured ?: Analysis.flat(framesAt(cf), cf)
-                    val s = preset.create(info, style, an, durMs, cw, ch, stereo)
-                    val e0 = openEncoder(cw, ch, cf, s.isStatic, false)
+                    val an = measured ?: Analysis.flat(framesAt(c.fps), c.fps)
+                    val s = preset.create(info, style, an, durMs, c.w, c.h, stereo)
+                    val e0 = openEncoder(c.mime, c.w, c.h, c.fps, s.isStatic)
                     scene = s; enc = e0; analysis = an
-                    vw = cw; vh = ch; fps = cf
+                    vw = c.w; vh = c.h; fps = c.fps; usedMime = c.mime
                     break
                 } catch (t: Throwable) {
                     failure = t
-                    whyBySize["${cw}x$ch"] = t.message ?: t.javaClass.simpleName
+                    why[key] = t.message ?: t.javaClass.simpleName
                 }
             }
             val e = enc ?: throw (failure ?: IllegalStateException("The video encoder could not start"))
@@ -386,9 +403,13 @@ object VideoRenderer {
 
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
-            val got = "${vw}x$vh at $fps fps"
-            return if (vw == baseW && vh == baseH) got
-            else "$got\n${baseW}x$baseH was not possible: ${whyBySize["${baseW}x$baseH"] ?: "the video chip refused it"}"
+            val got = "${vw}x$vh at $fps fps" + (if (usedMime == HEVC) " (H.265)" else "")
+            val gotRequested = (vw == baseW && vh == baseH) || (usedMime == HEVC && vw == hbW && vh == hbH)
+            if (gotRequested) return got
+            val reasons = ArrayList<String>()
+            why["$AVC ${baseW}x$baseH"]?.let { reasons.add("H.264: $it") }
+            if (chipH != null) why["$HEVC ${hbW}x$hbH"]?.let { reasons.add("H.265: $it") }
+            return "$got\n${baseW}x$baseH was not possible. " + (if (reasons.isEmpty()) "The video chip refused it." else reasons.joinToString(". "))
         } finally {
             for (t in drawers) { try { t.interrupt() } catch (_: Throwable) {} }
             try { pool?.shutdownNow() } catch (_: Throwable) {}
@@ -401,11 +422,11 @@ object VideoRenderer {
     }
 
     /** The H.264 chip's abilities (sizes, steps, frames per second), or null if the phone will not tell. */
-    private fun chipVideoCaps(): MediaCodecInfo.VideoCapabilities? {
+    private fun chipVideoCaps(mime: String): MediaCodecInfo.VideoCapabilities? {
         var c: MediaCodec? = null
         return try {
-            c = MediaCodec.createEncoderByType("video/avc")
-            c.codecInfo.getCapabilitiesForType("video/avc").videoCapabilities
+            c = MediaCodec.createEncoderByType(mime)
+            c.codecInfo.getCapabilitiesForType(mime).videoCapabilities
         } catch (_: Throwable) {
             null
         } finally {
@@ -431,18 +452,13 @@ object VideoRenderer {
     /**
      * Starts the H.264 encoder for this size. For still pictures it asks for the best quality the chip offers
      * (High profile, variable bitrate, no B-frames) and quietly falls back to plainer settings if the chip refuses.
-     * [strict] = true: if the chip says it cannot do this size / fps, give up at once so the caller can try a smaller one.
      */
-    private fun openEncoder(w: Int, h: Int, fps: Int, still: Boolean, strict: Boolean): MediaCodec {
-        val e = MediaCodec.createEncoderByType("video/avc")
+    private fun openEncoder(mime: String, w: Int, h: Int, fps: Int, still: Boolean): MediaCodec {
+        val e = MediaCodec.createEncoderByType(mime)
         var ok = false
         try {
-            val caps = e.codecInfo.getCapabilitiesForType("video/avc")
+            val caps = e.codecInfo.getCapabilitiesForType(mime)
             val vc = caps.videoCapabilities
-            if (strict && vc != null) {
-                if (!vc.isSizeSupported(w, h)) throw IllegalStateException("This phone's video chip cannot make ${w}x$h")
-                if (!vc.areSizeAndRateSupported(w, h, fps.toDouble())) throw IllegalStateException("This phone's video chip cannot make ${w}x$h at $fps fps")
-            }
             var bitrate = if (still) (w.toDouble() * h * STILL_BITS_PER_PIXEL).toLong() else MOVING_BITRATE.toLong()
             if (vc != null) bitrate = bitrate.coerceIn(vc.bitrateRange.lower.toLong(), vc.bitrateRange.upper.toLong())
             val vbrOk = try {
@@ -456,13 +472,15 @@ object VideoRenderer {
             }
 
             // attempts: (use High profile, use variable bitrate)
-            val attempts = if (still) listOf(Pair(true, true), Pair(false, true), Pair(false, false)) else listOf(Pair(false, false))
+            val attempts = if (!still) listOf(Pair(false, false))
+            else if (mime == AVC) listOf(Pair(true, true), Pair(false, true), Pair(false, false))
+            else listOf(Pair(false, true), Pair(false, false))
             var last: Throwable? = null
             for ((useHigh, useVbr) in attempts) {
                 if (useHigh && highLevel < 0) continue
                 if (useVbr && !vbrOk) continue
                 try {
-                    val fmt = MediaFormat.createVideoFormat("video/avc", w, h)
+                    val fmt = MediaFormat.createVideoFormat(mime, w, h)
                     fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
                     fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate.toInt())
                     fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
