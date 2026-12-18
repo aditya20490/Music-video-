@@ -35,7 +35,7 @@ class CoverScene(
     private val smooth = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     init {
-        val cover = squareCrop(info.cover)
+        val cover = squareCrop(info.cover, min(w, h)) // as sharp as the frame can show (up to 2160)
         val c = Canvas(frame)
         when (mode) {
             CoverMode.FULL -> {
