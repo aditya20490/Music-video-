@@ -372,7 +372,7 @@ class MainActivity : Activity() {
                 useOriginal = true
                 onDone()
             })
-            box.addView(tv("Biggest and sharpest. Takes a bit more space; some phones make it at 30 fps.", 12, grey).apply {
+            box.addView(tv("Biggest and sharpest. Some phones make it at a lower fps (25) because of the video chip. For a still picture it looks the same.", 12, grey).apply {
                 setPadding(dp(8), 0, dp(8), dp(8))
             })
         } else {
@@ -708,7 +708,7 @@ class MainActivity : Activity() {
                 val uri = saveToGallery(out)
                 runOnUiThread {
                     savedUri = uri
-                    status?.text = "Done: $made. Saved in your Gallery (Camera folder)"
+                    status?.text = "Done: $made\nSaved in your Gallery (Camera folder)"
                     btnOpen?.visibility = View.VISIBLE
                 }
             } catch (e: Throwable) {
