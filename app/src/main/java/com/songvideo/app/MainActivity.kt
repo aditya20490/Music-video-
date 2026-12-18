@@ -70,6 +70,8 @@ class MainActivity : Activity() {
     private var onEdit = false
     private var previewGen = 0
     private var savedUri: Uri? = null
+    private var useOriginal = false   // square preset: false = 2160x2160, true = the cover's original size (up to 3000)
+    private val COVER_KEEP = 3000
 
     private var preview: ImageView? = null
     private var bar: ProgressBar? = null
@@ -221,6 +223,11 @@ class MainActivity : Activity() {
             col.addView(presetRow())
         }
 
+        if (preset.id == "square") {
+            col.addView(section("VIDEO SIZE"))
+            col.addView(sizeRow())
+        }
+
         val shown = fields.filter { it.id in preset.roles }
         if (shown.isNotEmpty()) {
             col.addView(section("COLORS"))
@@ -322,6 +329,59 @@ class MainActivity : Activity() {
         row.addView(v)
         row.setOnClickListener { if (!rendering) pickPreset() }
         return row
+    }
+
+    // ---- square preset: 2160x2160, or the cover's original size (only when the cover really has more pixels)
+    private fun originalSide(): Int {
+        val c = info?.cover ?: return 0
+        return minOf(minOf(c.width, c.height), 3000) and 1.inv()
+    }
+
+    private fun originalAvailable() = originalSide() > 2160
+
+    /** 0 = the preset's own size (2160x2160). */
+    private fun chosenSide(): Int = if (useOriginal && originalAvailable()) originalSide() else 0
+
+    private fun sizeText(): String {
+        val s = chosenSide()
+        return if (s > 0) "$s x $s (original cover)" else "2160 x 2160"
+    }
+
+    private fun sizeRow(): View {
+        val row = rowBase()
+        val v = tv(sizeText(), 14, grey)
+        row.addView(labelCell("Size"))
+        row.addView(v)
+        row.setOnClickListener { if (!rendering) pickSize { v.text = sizeText() } }
+        return row
+    }
+
+    private fun pickSize(onDone: () -> Unit) {
+        val d = darkDialog()
+        val box = dialogBox()
+        box.addView(tv("Video size", 17, Color.WHITE, true))
+        box.addView(optionRow("2160 x 2160", !(useOriginal && originalAvailable())) {
+            d.dismiss()
+            useOriginal = false
+            onDone()
+        })
+        if (originalAvailable()) {
+            val s = originalSide()
+            box.addView(optionRow("Original cover: $s x $s", useOriginal) {
+                d.dismiss()
+                useOriginal = true
+                onDone()
+            })
+            box.addView(tv("Biggest and sharpest. Takes a bit more space; some phones make it at 30 fps.", 12, grey).apply {
+                setPadding(dp(8), 0, dp(8), dp(8))
+            })
+        } else {
+            val c = info?.cover
+            val t = if (c == null) "This song has no cover picture."
+            else "Original size is not available: this cover is only ${c.width} x ${c.height}, no bigger than 2160."
+            box.addView(tv(t, 13, 0xFF666666.toInt()).apply { setPadding(dp(8), dp(10), dp(8), dp(10)) })
+        }
+        showDialog(d, box)
     }
 
     private fun applyStyleToViews() {
@@ -523,10 +583,10 @@ class MainActivity : Activity() {
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(b, 0, b.size, o)
             if (o.outWidth <= 0 || o.outHeight <= 0) return null
-            // Videos are at most 1080 px tall, so a cover never needs more than 1080 px on its short side.
-            // Shrink by whole halves only while the short side stays at least 1080 (a 3000x3000 cover becomes 1500x1500).
+            // Keep the cover at full quality up to 3000 px on its short side (the biggest video size we offer).
+            // Shrink by whole halves only while the short side stays at least 3000 (a 6000x6000 cover becomes 3000x3000).
             var s = 1
-            while (minOf(o.outWidth, o.outHeight) / (s * 2) >= 1080 || maxOf(o.outWidth, o.outHeight) / s > 4096) s *= 2
+            while (minOf(o.outWidth, o.outHeight) / (s * 2) >= COVER_KEEP || maxOf(o.outWidth, o.outHeight) / s > 4096) s *= 2
             val o2 = BitmapFactory.Options().apply { inSampleSize = s }
             BitmapFactory.decodeByteArray(b, 0, b.size, o2)
         } catch (_: Throwable) {
@@ -635,10 +695,11 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val st = style
         val p = PRESETS[presetIdx]
+        val side = if (p.id == "square") chosenSide() else 0
         Thread {
             try {
                 val out = File(cacheDir, "out.mp4")
-                VideoRenderer.render(this, a, inf, p, st, out) { stage, pct ->
+                val made = VideoRenderer.render(this, a, inf, p, st, out, side) { stage, pct ->
                     runOnUiThread {
                         bar?.progress = pct
                         status?.text = "$stage $pct%"
@@ -647,7 +708,7 @@ class MainActivity : Activity() {
                 val uri = saveToGallery(out)
                 runOnUiThread {
                     savedUri = uri
-                    status?.text = "Done. Saved in your Gallery (Camera folder)"
+                    status?.text = "Done: $made. Saved in your Gallery (Camera folder)"
                     btnOpen?.visibility = View.VISIBLE
                 }
             } catch (e: Throwable) {
