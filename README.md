@@ -1,7 +1,9 @@
 # Song Video
 
 Android app (Kotlin, no external libraries). The user picks a song. The app reads its tags (title, artist,
-cover, embedded lyrics) and renders an MP4 using a "preset" (a visual style). Most presets are 1920x1080 at 30 fps.
+cover, embedded lyrics) and renders an MP4 using a "preset" (a visual style). Moving presets are 1920x1080 at 30 fps.
+The cover-art (still picture) presets are 4K at 60 fps (square: 2160x2160). The finished video is saved in DCIM/Camera, so it
+appears in the Gallery like a normal camera video.
 The original audio is copied into the MP4 bit for bit.
 
 The owner is NOT a programmer. They get code from Claude in chat and paste it into GitHub's web editor.
@@ -31,8 +33,10 @@ the owner pastes the build log and Claude fixes it.
    Supporting them would need a re-encode, so ask the owner first.
 2. App UI is pure black (#000000), including status and navigation bars.
 3. Presets are horizontal 1920x1080, 30 fps by default. The global ratio chooser (1:1, 9:16, 16:9) was removed on purpose.
-   A preset may still define its own size (`PresetDef.width/height`, even numbers). The owner asked for one square
-   preset ("Square cover only", 1080x1080). Do not bring the ratio chooser back.
+   A preset may still define its own size and speed (`PresetDef.width/height/fps`, even numbers). The three cover presets ask for
+   3840x2160 at 60 fps, the square one for 2160x2160 at 60 fps (the owner compared with CapCut and wants the same crispness).
+   If a phone's video chip cannot do that, the renderer steps down by itself. Do not bring the ratio chooser back.
+   Videos are saved to DCIM/Camera (owner's wish: like CapCut, straight in the Gallery). Do not move them back to Movies.
 4. No manual title / artist / cover / lyrics fields on the main screen. Everything comes from the song's tags.
    Only exception: if the song has no embedded lyrics and the preset shows lyrics, a small line offers to load a .lrc or .txt file.
 5. The user may change ONLY colours and the font, and only the ones the preset declares (`roles`, `usesFont`).
@@ -55,13 +59,15 @@ the owner pastes the build log and Claude fixes it.
   fails on huge covers (a 9 MB 3000x3000 JPEG); it is only the fallback now.
 - `Mp4Writer.kt`: `OutMux` (what the renderer needs from a muxer), `AndroidMux` (wraps MediaMuxer, for AAC) and `Mp4Writer`
   (our own MP4 writer for MP3: H.264 video + MP3 audio, samples first, index (moov) at the end).
-- `VideoRenderer.kt`: the render pipeline (section 5). Only FPS (30) and the bitrate live here. Video size comes from the preset.
+- `VideoRenderer.kt`: the render pipeline (section 5). The size and fps come from the preset; the bitrate knobs (`STILL_BITS_PER_PIXEL`,
+  `STILL_GOP_SECONDS`, `MOVING_BITRATE`) are at the top of the file.
 - Build files: `.github/workflows/build.yml`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`,
   `app/build.gradle.kts`, `app/src/main/AndroidManifest.xml`. Debug-signed APK. minSdk 29. Gradle 8.9, AGP 8.5.2, Kotlin 1.9.24, Java 17.
 
-Current presets: Deck, Cover + blurred sides, Square cover only (1:1, 1080x1080), Cover + solid colour sides.
+Current presets: Deck, Cover + blurred sides (4K), Square cover only (1:1, 2160x2160), Cover + solid colour sides (4K).
 The three cover presets show only the cover and a background (no text, lyrics or bars) and use a 900/1080 cover size
-(`COVER_FRAC` in `CoverScene.kt`).
+(`COVER_FRAC` in `CoverScene.kt`). They are all 60 fps. The cover is cut to a square of up to the frame's short side (2160),
+so it stays sharp; Deck still uses the 1080 cap (`squareCrop(info.cover)` default).
 
 ## 4. How to add a new preset
 
@@ -122,15 +128,20 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 
 1. If `needsAnalysis` is true, the song is analysed once (`AudioAnalyzer`), giving per-frame spectrum and VU arrays.
    Otherwise this step is skipped.
-2. STATIC scenes (`isStatic = true`): the frame is drawn and converted to YUV once and copied into every video frame.
-   No drawing threads. The encoder is the only cost. The encoder is asked for variable bitrate (if supported) and a keyframe every 2 s.
+2. STATIC scenes (`isStatic = true`): the frame is drawn and converted to YUV once. The encoder makes ONE piece of video
+   (`STILL_GOP_SECONDS` = 2 s, starting with a keyframe, High profile, variable bitrate, no B-frames when the chip allows). That
+   piece is kept in memory and written into the MP4 again and again until the song ends (each copy starts with its own keyframe,
+   timestamps shifted). So a still video takes seconds, not minutes, at any resolution. The last copy is cut at the song's end.
+   Before encoding, the renderer asks the chip if it can do the preset's size and fps; if not it tries the same fps at half size,
+   then 30 fps (`VideoRenderer.render`, candidate list). Do not go back to encoding every frame of a still picture.
 3. MOVING scenes: several DRAWING THREADS (up to 3, depending on CPU cores) each own a separate `Scene` instance and
    a bitmap, and draw different frames at the same time.
 4. Finished frames go into a hand-off map keyed by frame number. The encoder loop takes them strictly in order.
    A buffer is taken BEFORE a frame number is claimed. That ordering makes a deadlock impossible. Keep it.
 5. The ARGB to YUV420 colour conversion (BT.709, limited range, matching the colour tags on the video) is split
    into horizontal bands and run on 2-4 cores.
-6. The hardware H.264 encoder runs with `KEY_PRIORITY = 1` (not real-time, so full speed).
+6. The hardware H.264 encoder runs with `KEY_PRIORITY = 1` (not real-time, so full speed). `openEncoder` falls back to plainer
+   settings (no High profile, then fixed bitrate) if the chip refuses the best ones.
 7. The original compressed audio samples are copied into the MP4 interleaved with the video (through `AndroidMux` for AAC, `Mp4Writer` for MP3).
 
 ### Rules every Scene must follow (the pipeline depends on them)
@@ -169,6 +180,13 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 3. File size (not speed): the bitrate for moving presets is 10 Mbps (about 195 MB for 3 minutes). 6 Mbps gives roughly 40% smaller files
    at the cost of softer fine edges and a risk of banding in dark gradients.
 4. Ask the owner for the render time (song length vs time taken, phone model) before and after any change.
+
+## 5b. Quality notes (owner compared with CapCut)
+
+- The old blur came from the 1080 cap on the cover and the 1080x1080 / 30 fps output. CapCut exported 2160x2160 at 60 fps.
+- The still bitrate is `width x height x STILL_BITS_PER_PIXEL` (3.0: about 14 Mbps for 2160x2160, 25 Mbps for 4K). Raise it if the
+  owner still wants crisper, lower it for smaller files. Ask for a screenshot of a zoomed frame and the file size.
+- Moving presets (Deck) are still 1080p / 30 fps / 10 Mbps. Making them 4K needs the GPU path from "Not done yet".
 
 ## 6. Build and release
 
