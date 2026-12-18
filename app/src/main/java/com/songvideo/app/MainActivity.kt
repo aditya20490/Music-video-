@@ -644,10 +644,10 @@ class MainActivity : Activity() {
                         status?.text = "$stage $pct%"
                     }
                 }
-                val uri = saveToMovies(out)
+                val uri = saveToGallery(out)
                 runOnUiThread {
                     savedUri = uri
-                    status?.text = "Done. Saved in Movies/SongVideos"
+                    status?.text = "Done. Saved in your Gallery (Camera folder)"
                     btnOpen?.visibility = View.VISIBLE
                 }
             } catch (e: Throwable) {
@@ -662,16 +662,26 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun saveToMovies(f: File): Uri {
+    /** Saves straight into DCIM/Camera, so the video shows up in the Gallery like a normal camera video. */
+    private fun saveToGallery(f: File): Uri {
         val name = "SongVideo_${System.currentTimeMillis()}.mp4"
         val cv = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SongVideos")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Camera")
+            put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
+            put(MediaStore.Video.Media.IS_PENDING, 1)
         }
         val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cv)
-            ?: throw IllegalStateException("Could not create the file in Movies")
-        contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o) } }
+            ?: throw IllegalStateException("Could not create the file in the Camera folder")
+        try {
+            contentResolver.openOutputStream(uri)!!.use { o -> f.inputStream().use { it.copyTo(o, 1 shl 20) } }
+            val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+            contentResolver.update(uri, done, null, null)
+        } catch (t: Throwable) {
+            try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+            throw t
+        }
         f.delete()
         return uri
     }
