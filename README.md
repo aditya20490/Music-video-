@@ -186,6 +186,21 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 
 ## 5b. Quality notes (owner compared with CapCut)
 
+- The owner's phone H.264 chip reports a biggest picture of 3840 wide x 2176 high, so 3000x3000 is impossible in H.264 there. (The
+  983,040 macroblocks/s speed limit explains why 2160 is 30 fps, not why 3000 fails: my earlier guess about that was wrong.)
+  Fallback chain for the "Original cover" option: H.264 at the asked size, then H.265 (HEVC) at the asked size (`Cand` list in
+  `VideoRenderer.render`; H.265 is only tried when `sideOverride > 0`), then the chip's biggest square (e.g. 2176), then 2160, then half.
+  Each step also walks the fps ladder first. `Mp4Writer` writes H.265 (`hvc1` + `hvcC`, parameter sets from the encoder, 4:2:0 8 bit);
+  Android's own muxer (AAC songs) handles H.265 by itself. The H.265 path is untested on a real chip as of this writing: if a file
+  does not play, look at `hvcC()` in `Mp4Writer.kt` first. HEVC level 5.x caps a picture at about 8.9 million pixels (about 2985x2985),
+  so even a chip that supports H.265 may refuse 3000x3000; the "Done" message then names the reason.
+
+- The owner's phone chip is limited to 983,040 macroblocks (16x16 blocks) per second (H.264 level 5.1). That is why 2160x2160 comes out
+  at 30 fps (60 is over the limit) and why 3000x3000 only works at 27 fps or less. `VideoRenderer.render` therefore keeps the BIGGEST
+  size and lowers fps first (ladder 60, 30, 25, 24, 20, 15), and `probe()` asks the chip before any scene is built. If a size is still
+  refused, the "Done" message says why. A webm made by another tool does not prove the H.264 chip can do it (webm is a different,
+  software-made format).
+
 - `MainActivity.decodeSmall` keeps the cover at full quality up to 3000 px on its short side (`COVER_KEEP`). Before, it shrank a
   3000x3000 cover to 1500x1500, which made the 2160 video soft. Do not lower it again.
 - The old blur came from the 1080 cap on the cover and the 1080x1080 / 30 fps output. CapCut exported 2160x2160 at 60 fps.
