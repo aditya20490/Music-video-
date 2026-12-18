@@ -36,6 +36,9 @@ the owner pastes the build log and Claude fixes it.
    A preset may still define its own size and speed (`PresetDef.width/height/fps`, even numbers). The three cover presets ask for
    3840x2160 at 60 fps, the square one for 2160x2160 at 60 fps (the owner compared with CapCut and wants the same crispness).
    If a phone's video chip cannot do that, the renderer steps down by itself. Do not bring the ratio chooser back.
+   The square preset has a "Video size" row: 2160x2160 (default) or "Original cover" (the cover's own size, at most 3000x3000).
+   Original is offered only when the cover's short side is bigger than 2160 (`MainActivity.originalAvailable`). It is passed to
+   `VideoRenderer.render(..., sideOverride)`, which returns what was really made (the chip may force 2160 or 30 fps; the app shows it).
    Videos are saved to DCIM/Camera (owner's wish: like CapCut, straight in the Gallery). Do not move them back to Movies.
 4. No manual title / artist / cover / lyrics fields on the main screen. Everything comes from the song's tags.
    Only exception: if the song has no embedded lyrics and the preset shows lyrics, a small line offers to load a .lrc or .txt file.
@@ -183,6 +186,8 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 
 ## 5b. Quality notes (owner compared with CapCut)
 
+- `MainActivity.decodeSmall` keeps the cover at full quality up to 3000 px on its short side (`COVER_KEEP`). Before, it shrank a
+  3000x3000 cover to 1500x1500, which made the 2160 video soft. Do not lower it again.
 - The old blur came from the 1080 cap on the cover and the 1080x1080 / 30 fps output. CapCut exported 2160x2160 at 60 fps.
 - The still bitrate is `width x height x STILL_BITS_PER_PIXEL` (3.0: about 14 Mbps for 2160x2160, 25 Mbps for 4K). Raise it if the
   owner still wants crisper, lower it for smaller files. Ask for a screenshot of a zoomed frame and the file size.
