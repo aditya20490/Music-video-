@@ -34,7 +34,7 @@ class AndroidMux(file: File) : OutMux {
  * A small MP4 writer for the one thing Android's MediaMuxer refuses: MP3 audio.
  * The MP3 frames are copied in exactly as they are (not decoded, not re-encoded).
  * Layout: ftyp, then mdat (all samples, in the order they arrive), then moov (the index) at the end.
- * Tracks: one H.264 video track (from the encoder) and one MP3 audio track.
+ * Tracks: one H.264 or H.265 video track (from the encoder) and one MP3 audio track.
  */
 class Mp4Writer(private val file: File) : OutMux {
 
@@ -76,7 +76,7 @@ class Mp4Writer(private val file: File) : OutMux {
     override fun addTrack(format: MediaFormat): Int {
         check(!started) { "Tracks must be added before start()" }
         val mime = format.getString(MediaFormat.KEY_MIME) ?: ""
-        val video = mime == "video/avc"
+        val video = mime == "video/avc" || mime == "video/hevc"
         require(video || mime == "audio/mpeg") { "Mp4Writer cannot store $mime" }
         tracks.add(Track(video, format))
         return tracks.size - 1
@@ -216,6 +216,46 @@ class Mp4Writer(private val file: File) : OutMux {
         return res
     }
 
+    /** Removes the "00 00 03" protection bytes from the start of a NAL unit, so header fields can be read bit-exact. */
+    private fun unescape(d: ByteArray, from: Int, max: Int): ByteArray {
+        val o = ByteArray(max)
+        var n = 0
+        var zeros = 0
+        var i = from
+        while (i < d.size && n < max) {
+            val b = d[i].toInt() and 255
+            if (zeros >= 2 && b == 3) { zeros = 0; i++; continue }
+            o[n++] = b.toByte()
+            zeros = if (b == 0) zeros + 1 else 0
+            i++
+        }
+        return o
+    }
+
+    /** The "hvcC" box (H.265 decoder setup). Profile, level and flags are copied from the SPS; 4:2:0, 8 bit is assumed (that is what we ask the encoder for). */
+    private fun hvcC(vps: ByteArray, sps: ByteArray, pps: ByteArray): Box {
+        val r = unescape(sps, 2, 16)               // skip the 2-byte NAL header
+        val nested = r[0].toInt() and 1             // sps_temporal_id_nesting_flag
+        return Box("hvcC").apply {
+            u8(1)                                     // version
+            u8(r[1].toInt() and 255)                  // profile space, tier, profile
+            bytes(r.copyOfRange(2, 6))                // profile compatibility flags
+            bytes(r.copyOfRange(6, 12))               // constraint flags
+            u8(r[12].toInt() and 255)                 // level
+            u16(0xF000)                               // min spatial segmentation: unknown
+            u8(0xFC)                                  // parallelism: unknown
+            u8(0xFD)                                  // 4:2:0
+            u8(0xF8)                                  // luma 8 bit
+            u8(0xF8)                                  // chroma 8 bit
+            u16(0)                                    // average frame rate: unknown
+            u8((1 shl 3) or (nested shl 2) or 3)      // 1 temporal layer, 4-byte NAL lengths
+            u8(3)                                     // three parameter-set arrays
+            u8(0x80 or 32); u16(1); u16(vps.size); bytes(vps)
+            u8(0x80 or 33); u16(1); u16(sps.size); bytes(sps)
+            u8(0x80 or 34); u16(1); u16(pps.size); bytes(pps)
+        }
+    }
+
     /** One MP3 frame = 1152 samples (MPEG-1) or 576 (MPEG-2). Read from the frame header itself. */
     private fun mp3SamplesPerFrame(d: ByteArray, n: Int, f: MediaFormat): Int {
         if (n >= 4 && (d[0].toInt() and 0xFF) == 0xFF && (d[1].toInt() and 0xE0) == 0xE0) {
@@ -308,41 +348,56 @@ class Mp4Writer(private val file: File) : OutMux {
         for (i in 0 until n) total += durs[i]
         val movieDur = total * movieTs / ts
 
-        // SPS / PPS from the encoder's output format
+        val hevc = t.format.getString(MediaFormat.KEY_MIME) == "video/hevc"
+
+        // Parameter sets from the encoder's output format (H.264: SPS + PPS, H.265: VPS + SPS + PPS)
+        var vps: ByteArray? = null
         var sps: ByteArray? = null
         var pps: ByteArray? = null
-        for (key in arrayOf("csd-0", "csd-1")) {
+        for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
             val bb = t.format.getByteBuffer(key) ?: continue
             val raw = ByteArray(bb.remaining())
             bb.duplicate().get(raw)
             for (nal in splitNals(raw)) {
-                val type = nal[0].toInt() and 31
-                if (type == 7 && sps == null) sps = nal
-                if (type == 8 && pps == null) pps = nal
+                if (nal.isEmpty()) continue
+                if (hevc) {
+                    val type = (nal[0].toInt() shr 1) and 63
+                    if (type == 32 && vps == null) vps = nal
+                    if (type == 33 && sps == null) sps = nal
+                    if (type == 34 && pps == null) pps = nal
+                } else {
+                    val type = nal[0].toInt() and 31
+                    if (type == 7 && sps == null) sps = nal
+                    if (type == 8 && pps == null) pps = nal
+                }
             }
         }
         val spsB = sps ?: throw IllegalStateException("The video encoder gave no SPS")
         val ppsB = pps ?: throw IllegalStateException("The video encoder gave no PPS")
 
-        val avcC = Box("avcC").apply {
-            u8(1); u8(spsB[1].toInt() and 255); u8(spsB[2].toInt() and 255); u8(spsB[3].toInt() and 255)
-            u8(0xFF)      // 4-byte NAL lengths
-            u8(0xE1)      // one SPS
-            u16(spsB.size); bytes(spsB)
-            u8(1)         // one PPS
-            u16(ppsB.size); bytes(ppsB)
-            val profile = spsB[1].toInt() and 255
-            if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 ||
-                profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138 ||
-                profile == 139 || profile == 134
-            ) {
-                u8(0xFD); u8(0xF8); u8(0xF8); u8(0) // 4:2:0, 8 bit, no extra SPS
+        val config: Box = if (hevc) {
+            hvcC(vps ?: throw IllegalStateException("The video encoder gave no VPS"), spsB, ppsB)
+        } else {
+            Box("avcC").apply {
+                u8(1); u8(spsB[1].toInt() and 255); u8(spsB[2].toInt() and 255); u8(spsB[3].toInt() and 255)
+                u8(0xFF)      // 4-byte NAL lengths
+                u8(0xE1)      // one SPS
+                u16(spsB.size); bytes(spsB)
+                u8(1)         // one PPS
+                u16(ppsB.size); bytes(ppsB)
+                val profile = spsB[1].toInt() and 255
+                if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 ||
+                    profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138 ||
+                    profile == 139 || profile == 134
+                ) {
+                    u8(0xFD); u8(0xF8); u8(0xF8); u8(0) // 4:2:0, 8 bit, no extra SPS
+                }
             }
         }
         val colr = Box("colr").apply {
             str("nclx"); u16(1); u16(1); u16(1); u8(0) // BT.709, limited range
         }
-        val avc1 = Box("avc1").apply {
+        val avc1 = Box(if (hevc) "hvc1" else "avc1").apply {
             zeros(6); u16(1)
             u16(0); u16(0); zeros(12)
             u16(w); u16(h)
@@ -350,7 +405,7 @@ class Mp4Writer(private val file: File) : OutMux {
             u32(0); u16(1)
             zeros(32)
             u16(0x0018); u16(0xFFFF)
-            add(avcC); add(colr)
+            add(config); add(colr)
         }
 
         val stts = Box("stts").apply {
