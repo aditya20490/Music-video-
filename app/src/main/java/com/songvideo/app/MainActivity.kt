@@ -167,6 +167,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, 0)
         })
         col.addView(btn("Choose song", true) { pickSong() }.apply { layoutParams = lp(MATCH, WRAP, 40) })
+        col.addView(btn("Compilation video", false) { startActivity(Intent(this, CompilationActivity::class.java)) })
         setContentView(col)
     }
 
