@@ -21,9 +21,11 @@ import kotlin.math.max
 //    converted to video colours once, the encoder makes ONE short piece of video from it (GOP_SECONDS long,
 //    starting with a full keyframe), and that piece is written into the file again and again until the song
 //    ends. Then the next song's picture gets its own piece. At most 15 pieces are ever encoded.
-//  - The songs' ORIGINAL compressed audio is copied into the MP4 one song after the other, bit for bit
-//    (AAC through Android's muxer, MP3 through our own Mp4Writer). Nothing is decoded or re-encoded.
-//    The song is not analysed either, so no audio is ever decoded at all.
+//  - When the songs can be joined as they are (all MP3, or all AAC with the same settings), their ORIGINAL compressed
+//    audio is copied into the MP4 one song after the other, bit for bit (AAC through Android's muxer, MP3 through
+//    our own Mp4Writer). Nothing is decoded or re-encoded.
+//  - Otherwise (mixed types / sample rates / channels, or FLAC / WAV / OGG) CompAudioConverter makes ONE AAC track
+//    from all songs first (owner's decision: any song must work), and that track is copied into the video.
 // ------------------------------------------------------------------------------------------------
 
 /** One song as the renderer needs it. */
@@ -46,7 +48,7 @@ object CompilationRenderer {
 
     private const val AVC = "video/avc"
 
-    // Only these two can be joined into one audio track without changing a single byte.
+    // Only these two can be joined into one audio track without changing a single byte (when their settings match).
     private val AUDIO_OK = setOf("audio/mp4a-latm", "audio/mpeg")
 
     /** One way to make the video: which size, which fps. */
@@ -55,7 +57,11 @@ object CompilationRenderer {
     /** One encoded video sample, kept in memory so it can be written many times. */
     private class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int)
 
-    private fun kind(mime: String) = if (mime == "audio/mpeg") "MP3" else "AAC (.m4a)"
+    private fun kind(mime: String) = when (mime) {
+        "audio/mpeg" -> "MP3"
+        "audio/mp4a-latm" -> "AAC (.m4a)"
+        else -> mime.removePrefix("audio/").uppercase(Locale.ROOT)
+    }
 
     private fun bytesOf(b: ByteBuffer?): ByteArray? {
         if (b == null) return null
@@ -83,7 +89,8 @@ object CompilationRenderer {
 
     /**
      * Reads a song's audio settings and its exact length (without decoding anything).
-     * Throws a plain-language message when the song cannot go into a compilation.
+     * Any audio type is accepted here (songs that cannot be copied are converted later).
+     * Throws a plain-language message only when the file has no readable sound.
      */
     fun probeAudio(ctx: Context, uri: Uri): CompAudio {
         val ex = MediaExtractor()
@@ -97,11 +104,6 @@ object CompilationRenderer {
             require(idx >= 0) { "No audio track found in this file" }
             val f = ex.getTrackFormat(idx)
             val mime = f.getString(MediaFormat.KEY_MIME) ?: ""
-            if (mime !in AUDIO_OK) {
-                throw IllegalStateException(
-                    "This song is ${mime.removePrefix("audio/")}. To keep the audio untouched it must be MP3 or AAC (.m4a)."
-                )
-            }
             val sr = if (f.containsKey(MediaFormat.KEY_SAMPLE_RATE)) f.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44100
             val ch = if (f.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) f.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
             val csd = csdOf(f, "csd-0")
@@ -124,6 +126,29 @@ object CompilationRenderer {
             require(count > 0) { "Could not read the song length" }
             val frame = if (count > 1) (last - first) / (count - 1) else 0L
             return CompAudio(mime, sr, ch, csd, last + frame, f)
+        } finally {
+            try { ex.release() } catch (_: Throwable) {}
+        }
+    }
+
+    /** true = every song is MP3 or AAC with identical settings, so the original audio can be copied untouched. */
+    fun canCopy(audios: List<CompAudio>): Boolean {
+        if (audios.isEmpty()) return false
+        for (a in audios) if (a.mime !in AUDIO_OK) return false
+        for (i in 1 until audios.size) if (mismatch(audios[0], audios[i]) != null) return false
+        return true
+    }
+
+    /** The audio track format of a file (used for the converted temp file). */
+    private fun audioFormatOf(ctx: Context, uri: Uri): MediaFormat {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(ctx, uri, null)
+            for (i in 0 until ex.trackCount) {
+                val f = ex.getTrackFormat(i)
+                if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) return f
+            }
+            throw IllegalStateException("The converted audio file has no audio track")
         } finally {
             try { ex.release() } catch (_: Throwable) {}
         }
@@ -152,31 +177,52 @@ object CompilationRenderer {
         var started = false
         var pool: ExecutorService? = null
         var cur: MediaExtractor? = null
+        var tmpAudio: File? = null
         try {
-            // 1. Read every song's audio settings and exact length. Nothing is decoded.
+            // 1. Read every song's audio settings and exact length. Nothing is decoded here.
             val n = songs.size
             val audios = ArrayList<CompAudio>()
             for ((i, s) in songs.withIndex()) {
-                onProgress("Reading songs", i * 10 / n)
+                onProgress("Reading songs", i * 4 / n)
                 val a = try {
                     probeAudio(ctx, s.uri)
                 } catch (t: Throwable) {
                     throw IllegalStateException("Song ${i + 1} (${s.title}): ${t.message ?: t.javaClass.simpleName}")
                 }
-                if (i > 0) {
-                    val why = mismatch(audios[0], a)
-                    if (why != null) {
-                        throw IllegalStateException(
-                            "Song ${i + 1} (${s.title}) cannot be joined with song 1: $why. " +
-                                "To keep every song's audio untouched, all songs must be the same type with the same settings."
-                        )
-                    }
-                }
                 audios.add(a)
             }
+
+            // 1b. The audio: copy the original samples when the songs match, otherwise convert everything once.
+            val copyAudio = canCopy(audios)
             val startsUs = LongArray(n + 1)
-            for (i in 0 until n) startsUs[i + 1] = startsUs[i] + audios[i].durationUs
+            val srcUris: List<Uri>
+            val srcOffs: LongArray
+            val aFormat: MediaFormat
+            val aMime: String
+            var convRate = 0
+            if (copyAudio) {
+                for (i in 0 until n) startsUs[i + 1] = startsUs[i] + audios[i].durationUs
+                srcUris = songs.map { it.uri }
+                srcOffs = LongArray(n) { startsUs[it] }
+                aFormat = audios[0].format
+                aMime = audios[0].mime
+            } else {
+                convRate = CompAudioConverter.targetRate(audios.map { it.sampleRate })
+                val tmp = File(ctx.cacheDir, "comp_audio.m4a")
+                tmpAudio = tmp
+                val st = CompAudioConverter.convert(
+                    ctx, songs.map { it.uri }, songs.map { it.title }, audios.map { it.durationUs }, convRate, tmp
+                ) { si, fr -> onProgress("Converting audio ${si + 1}/$n", 5 + ((si + fr) * 40f / n).toInt()) }
+                for (i in 0..n) startsUs[i] = st[i]
+                val tUri = Uri.fromFile(tmp)
+                srcUris = listOf(tUri)
+                srcOffs = longArrayOf(0L)
+                aFormat = audioFormatOf(ctx, tUri)
+                aMime = "audio/mp4a-latm"
+            }
             val totalUs = startsUs[n]
+            val vBase = if (copyAudio) 15 else 48      // progress: where the video part starts ...
+            val vSpan = if (copyAudio) 84 else 51      // ... and how many percent it covers
 
             // 2. Pick the biggest size this phone's video chip can really do (same idea as the cover presets):
             //    the preset's size first, the same size at lower fps, then half the size.
@@ -223,19 +269,20 @@ object CompilationRenderer {
             val fps = cd.fps
 
             // 3. The picture (built once: photo, fade, title, list).
-            onProgress("Preparing picture", 12)
+            onProgress("Preparing picture", vBase - 3)
             val compSongs = songs.mapIndexed { i, s -> CompSong(s.title, startsUs[i] / 1000L) }
             val scene = preset.create(photo, style, compSongs, vw, vh)
 
-            // 4. Muxer + the audio track (original compressed samples, one song after the other).
+            // 4. Muxer + the audio track (compressed samples, one song after the other).
             if (outFile.exists()) outFile.delete()
-            val m: OutMux = if (audios[0].mime == "audio/mpeg") Mp4Writer(outFile) else AndroidMux(outFile)
+            val m: OutMux = if (aMime == "audio/mpeg") Mp4Writer(outFile) else AndroidMux(outFile)
             muxer = m
-            val aTrack = m.addTrack(audios[0].format)
+            val aTrack = m.addTrack(aFormat)
 
             var maxIn = 0
-            for (a in audios) {
-                if (a.format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxIn = max(maxIn, a.format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+            val fmts: List<MediaFormat> = if (copyAudio) audios.map { it.format } else listOf(aFormat)
+            for (f in fmts) {
+                if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxIn = max(maxIn, f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
             }
             val abuf = ByteBuffer.allocate(max(maxIn, 1 shl 20))
             val ai = MediaCodec.BufferInfo()
@@ -243,33 +290,33 @@ object CompilationRenderer {
             var audioDone = false
             var offUs = 0L
 
-            // opens the next song's audio (or marks the audio as finished)
+            // opens the next audio source (or marks the audio as finished)
             fun openNext() {
                 try { cur?.release() } catch (_: Throwable) {}
                 cur = null
                 aSong++
-                if (aSong >= n) { audioDone = true; return }
+                if (aSong >= srcUris.size) { audioDone = true; return }
                 val ex = MediaExtractor()
                 cur = ex
-                ex.setDataSource(ctx, songs[aSong].uri, null)
+                ex.setDataSource(ctx, srcUris[aSong], null)
                 var idx = -1
                 for (i in 0 until ex.trackCount) {
                     val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: ""
                     if (mime.startsWith("audio/")) { idx = i; break }
                 }
-                require(idx >= 0) { "No audio track found in song ${aSong + 1}" }
+                require(idx >= 0) { "No audio track found in the audio source ${aSong + 1}" }
                 ex.selectTrack(idx)
-                offUs = startsUs[aSong]
+                offUs = srcOffs[aSong]
             }
             openNext()
 
-            // Copies original audio samples up to limitUs, so audio and video stay interleaved in the file.
+            // Copies audio samples up to limitUs, so audio and video stay interleaved in the file.
             fun pumpAudio(limitUs: Long) {
                 while (!audioDone) {
                     val ex = cur
                     if (ex == null) { audioDone = true; break }
                     val t = ex.sampleTime
-                    if (t == -1L) { openNext(); continue }     // this song is finished: go on with the next one
+                    if (t == -1L) { openNext(); continue }     // this source is finished: go on with the next one
                     if (t < 0) { ex.advance(); continue }      // silent priming block of some m4a files: skip, not the end
                     val ts = offUs + t
                     if (ts > limitUs) break
@@ -301,7 +348,7 @@ object CompilationRenderer {
             var cursorUs = 0L   // the next picture never starts before this (only matters if a chip ever reordered frames)
 
             for (i in 0 until n) {
-                onProgress("Rendering", 15 + i * 84 / n)
+                onProgress("Rendering", vBase + i * vSpan / n)
                 scene.draw(canvas, i)
                 bmp.getPixels(px, 0, vw, 0, 0, vw, vh)
                 band(
@@ -361,7 +408,8 @@ object CompilationRenderer {
 
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
-            val got = "${vw}x$vh at $fps fps, $n songs, ${fmtDur(totalUs)}"
+            val audioNote = if (copyAudio) "" else "\nAudio: the songs differ in type or settings, so they were converted once into one AAC track (256 kbps, stereo, $convRate Hz)."
+            val got = "${vw}x$vh at $fps fps, $n songs, ${fmtDur(totalUs)}$audioNote"
             if (vw == baseW && vh == baseH) return got
             val reason = why["${baseW}x$baseH"]
             return "$got\n${baseW}x$baseH was not possible. " + (if (reason == null) "The video chip refused it." else reason.replaceFirstChar { it.uppercase() })
@@ -370,6 +418,7 @@ object CompilationRenderer {
             try { if (started) muxer?.stop() } catch (_: Throwable) {}
             try { muxer?.release() } catch (_: Throwable) {}
             try { cur?.release() } catch (_: Throwable) {}
+            try { tmpAudio?.delete() } catch (_: Throwable) {}
         }
     }
 
