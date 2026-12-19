@@ -64,6 +64,10 @@ the owner pastes the build log and Claude fixes it.
   (our own MP4 writer for MP3: H.264 video + MP3 audio, samples first, index (moov) at the end).
 - `VideoRenderer.kt`: the render pipeline (section 5). The size and fps come from the preset; the bitrate knobs (`STILL_BITS_PER_PIXEL`,
   `STILL_GOP_SECONDS`, `MOVING_BITRATE`) are at the top of the file.
+- COMPILATION MAKER (separate from the song maker; shares only `OutMux`/`AndroidMux`/`Mp4Writer`; see section 4b):
+  `CompilationActivity.kt` (its own screen, opened by the "Compilation video" button on the home screen),
+  `CompPresets.kt` (`CompStyle`, `CompSong`, `CompScene`, `CompPresetDef`, `COMP_PRESETS`, `COMP_MAX_SONGS` = 15),
+  `JukeboxScene.kt` (preset "Audio jukebox"), `CompilationRenderer.kt` (the renderer).
 - Build files: `.github/workflows/build.yml`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`,
   `app/build.gradle.kts`, `app/src/main/AndroidManifest.xml`. Debug-signed APK. minSdk 29. Gradle 8.9, AGP 8.5.2, Kotlin 1.9.24, Java 17.
 
@@ -122,6 +126,39 @@ Skeleton of a MOVING preset:
 
 For a STATIC preset (nothing ever moves): build the whole frame in `init`, `draw` just blits it, and add
 `override val isStatic: Boolean get() = true`.
+
+## 4b. Compilation maker (one photo + up to 15 songs -> one video)
+
+Completely separate from the song maker: own screen, own presets list, own renderer. Never mix the two (no `Style`, `PRESETS`,
+`Scene`, `VideoRenderer` in compilation code, and no compilation code in those).
+
+- Screen (`CompilationActivity`): photo, title texts (3 title lines + header text, any may be empty = hidden), song list
+  (add up to 15, move up / down, remove, tap a name to rename), colour rows with a gradient colour pad + hex + quick colours,
+  title font and list font (built-in or own .ttf/.otf), video size (4K or Full HD), preview (1280 px), Create.
+- The song names in the list come from the title tag (file name if none) and can be renamed. Cover art, artist and lyrics of the
+  songs are NOT used. The only picture is the user's photo.
+- "Background" colour row has an extra option "Use the colour of my photo" (`CompStyle.bgFromPhoto`): `compPhotoColor()` in
+  `JukeboxScene.kt` takes the photo's average colour and darkens it (`PHOTO_BG_DARKEN`, `PHOTO_BG_MAX_V`) so the light text stays readable.
+- Audio: all songs must be the same type (all MP3 or all AAC/.m4a) with the same sample rate, channel count and (AAC) settings.
+  Then their ORIGINAL compressed samples are written one after the other, bit for bit (rule 1 still holds). Mixed types are refused
+  in the screen with a plain message (`CompilationRenderer.probeAudio` / `mismatch`). Joining different types would need a re-encode:
+  ask the owner first. Song start times (the timestamps in the list) come from the exact audio length of each song
+  (last audio block time + one block, read without decoding).
+- Speed: the picture only changes when the next song starts, so it is the still-picture technique once per song: draw one picture
+  per song (`CompScene.draw(canvas, songIndex)`), encode ONE `GOP_SECONDS` piece with a fresh encoder, copy it until the next song
+  starts. At most 15 pieces get encoded. All pieces must share the same SPS/PPS (checked; the render stops with a message if not).
+  Same encoder settings as the stills (High profile, VBR, no B-frames, `BITS_PER_PIXEL` 3.0). Helpers `chipVideoCaps`, `probe`,
+  `copyCached`, `band` are copies of the private ones in `VideoRenderer.kt` (kept private there on purpose).
+- Size ladder: preset size (4K) at 30 fps, then lower fps, then half size. Preset fps is 30 (a still picture needs no more, and the
+  owner's chip does 4K at 30). Files can get big for hour-long compilations (Full HD is the small option). `Mp4Writer` (MP3) stops at 4 GB.
+- To add a compilation preset: write `<Name>Scene.kt` (implement `CompScene`; build everything in the constructor, `draw` only blits
+  the base picture and the per-song marker), add a `CompPresetDef` to `COMP_PRESETS`. Colour rows come from `roles`.
+- `JukeboxScene` works in a 1920x1080 design space measured from the owner's reference picture (list rows every 583/15 px starting at
+  y 262, names x 1448, timestamps right-aligned at x 1430, speaker icon left of the timestamp, title block 450 px wide centred at x 1012
+  between two lines, photo 1300 px wide fading out). A short list is centred around the same middle as a full list of 15.
+  Not copied from the reference on purpose: the T-Series logo and the faint light beams across the right side.
+- Not compiled or run by Claude in chat. First thing to check after a build: one rendered frame at 4K, a 2-song and a 15-song
+  compilation with different timestamps (under and over one hour), a very long song name, a photo with an EXIF rotation.
 
 ## 5. SPEED: how rendering is kept fast (follow these rules in every preset)
 
