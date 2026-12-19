@@ -187,6 +187,7 @@ class CompilationActivity : Activity() {
     private var btnOpen: Button? = null
     private var songsBox: LinearLayout? = null
     private var songsInfo: TextView? = null
+    private var audioNote: TextView? = null
     private var photoValue: TextView? = null
     private var titleFontValue: TextView? = null
     private var listFontValue: TextView? = null
@@ -327,13 +328,16 @@ class CompilationActivity : Activity() {
         val si = tv("", 13, grey).apply { setPadding(0, dp(2), 0, dp(2)) }
         songsInfo = si
         col.addView(si)
+        val an = tv("", 12, grey).apply { setPadding(0, 0, 0, dp(4)) }
+        audioNote = an
+        col.addView(an)
         val sb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         songsBox = sb
         col.addView(sb)
         col.addView(btn("Add songs", false) { pickSongs() })
         col.addView(tv(
             "Songs play in the order shown. Use the arrows to move a song up or down, tap a name to change how it is written in the list. " +
-                "All songs must be the same type (all MP3, or all .m4a) with the same settings, so their audio stays exactly untouched.",
+                "Any song type works: MP3, m4a, FLAC, WAV, OGG, mono or stereo, any sample rate.",
             12, grey
         ).apply { setPadding(0, dp(8), 0, 0) })
         rebuildSongs()
@@ -525,6 +529,19 @@ class CompilationActivity : Activity() {
         for (s0 in items) total += s0.audio.durationUs / 1000L
         songsInfo?.text = if (items.isEmpty()) "No songs yet (up to $COMP_MAX_SONGS)."
         else "${items.size} of $COMP_MAX_SONGS songs, ${fmtDur(total)} in total"
+        val an = audioNote
+        if (an != null) {
+            if (items.isEmpty()) {
+                an.text = ""
+            } else if (CompilationRenderer.canCopy(items.map { it.audio })) {
+                an.text = "Audio: kept exactly as it is in your files."
+                an.setTextColor(0xFF6FBF73.toInt())
+            } else {
+                an.text = "Audio: these songs differ in type or settings, so they are converted once into one high-quality " +
+                    "AAC track (256 kbps, stereo). This takes a little longer."
+                an.setTextColor(0xFFE0A040.toInt())
+            }
+        }
 
         for ((i, item) in items.withIndex()) {
             val row = LinearLayout(this).apply {
@@ -822,10 +839,8 @@ class CompilationActivity : Activity() {
     private fun showProblems(lines: List<String>) {
         val d = darkDialog()
         val box = dialogBox()
-        box.addView(tv("Some songs were not added", 17, Color.WHITE, true))
-        val msg = lines.joinToString("\n\n") { "•  $it" } +
-            "\n\nTo keep every song's audio exactly untouched, all songs in one compilation must be the same type " +
-            "(all MP3, or all .m4a) with the same sample rate and channels."
+        box.addView(tv("Some files were not added", 17, Color.WHITE, true))
+        val msg = lines.joinToString("\n\n") { "•  $it" }
         box.addView(ScrollView(this).apply {
             layoutParams = lp(MATCH, WRAP, 10)
             addView(tv(msg, 14, 0xFFCCCCCC.toInt()))
@@ -893,16 +908,14 @@ class CompilationActivity : Activity() {
         return t?.takeIf { it.isNotBlank() } ?: nameOf(uri).substringBeforeLast('.')
     }
 
-    /** Checks every picked song (type, settings, exact length) and adds the ones that fit. */
+    /** Reads every picked song (type, settings, exact length) and adds it. Any song type is accepted. */
     private fun addSongs(uris: List<Uri>) {
         if (rendering) return
         Toast.makeText(this, "Reading songs…", Toast.LENGTH_SHORT).show()
-        val first: CompAudio? = items.firstOrNull()?.audio
         val room0 = COMP_MAX_SONGS - items.size
         Thread {
             val added = ArrayList<Item>()
             val problems = ArrayList<String>()
-            var reference = first
             var room = room0
             for (u in uris) {
                 if (room <= 0) {
@@ -912,12 +925,6 @@ class CompilationActivity : Activity() {
                 val nm = titleOf(u)
                 try {
                     val a = CompilationRenderer.probeAudio(this, u)
-                    val why = reference?.let { CompilationRenderer.mismatch(it, a) }
-                    if (why != null) {
-                        problems.add("$nm: $why")
-                        continue
-                    }
-                    if (reference == null) reference = a
                     added.add(Item(u, nm, a))
                     room--
                 } catch (t: Throwable) {
