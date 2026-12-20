@@ -662,12 +662,24 @@ class MainActivity : Activity() {
         val a = audioUri ?: return
         val inf = info ?: return
         if (rendering) return
+        if (RenderService.busy) {
+            Toast.makeText(this, "A video is still being made in the background", Toast.LENGTH_LONG).show()
+            return
+        }
         rendering = true
         btnCreate?.isEnabled = false
         btnOpen?.visibility = View.GONE
         bar?.apply { progress = 0; visibility = View.VISIBLE }
         status?.text = "Starting…"
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Keep rendering when the person leaves the app: foreground service + progress notification (RenderService.kt)
+        val appCtx = applicationContext
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 91)
+        }
+        RenderService.begin(appCtx, "Making your video")
         val st = style
         val p = PRESETS[presetIdx]
         val side = if (p.id == "square") chosenSide() else 0
@@ -675,20 +687,25 @@ class MainActivity : Activity() {
             try {
                 val out = File(cacheDir, "out.mp4")
                 val made = VideoRenderer.render(this, a, inf, p, st, out, side) { stage, pct ->
+                    RenderService.progress(appCtx, stage, pct)
                     runOnUiThread {
                         bar?.progress = pct
                         status?.text = "$stage $pct%"
                     }
                 }
+                RenderService.progress(appCtx, "Saving to your Gallery", 100)
                 val uri = saveToGallery(out)
+                RenderService.end(appCtx, true, "Saved in your Gallery (Camera folder)", uri)
                 runOnUiThread {
                     savedUri = uri
                     status?.text = "Done: $made\nSaved in your Gallery (Camera folder)"
                     btnOpen?.visibility = View.VISIBLE
                 }
             } catch (e: Throwable) {
+                RenderService.end(appCtx, false, e.message ?: e.javaClass.simpleName, null)
                 runOnUiThread { status?.text = "Failed: ${e.message ?: e.javaClass.simpleName}" }
             } finally {
+                if (RenderService.busy) RenderService.end(appCtx, false, "The render stopped unexpectedly", null)
                 runOnUiThread {
                     rendering = false
                     btnCreate?.isEnabled = true
@@ -736,7 +753,9 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (rendering) {
-            Toast.makeText(this, "Still rendering, please wait", Toast.LENGTH_SHORT).show()
+            // leave the screen but keep rendering (RenderService keeps it alive)
+            Toast.makeText(this, "Still rendering. It keeps going in the background", Toast.LENGTH_SHORT).show()
+            moveTaskToBack(true)
             return
         }
         if (onEdit) {
