@@ -53,6 +53,7 @@ class MainActivity : Activity() {
         ColorField("accent", "Accent: spectrum, glow, lines", { it.accent }, { s, c -> s.copy(accent = c) }),
         ColorField("title", "Song title", { it.title }, { s, c -> s.copy(title = c) }),
         ColorField("artist", "Artist name", { it.artist }, { s, c -> s.copy(artist = c) }),
+        ColorField("wave", "Waveform line", { it.wave }, { s, c -> s.copy(wave = c) }),
         ColorField("lyricOn", "Lyrics: current line", { it.lyricOn }, { s, c -> s.copy(lyricOn = c) }),
         ColorField("lyricOff", "Lyrics: other lines", { it.lyricOff }, { s, c -> s.copy(lyricOff = c) })
     )
@@ -458,74 +459,32 @@ class MainActivity : Activity() {
         val box = dialogBox()
         box.addView(tv(title, 17, Color.WHITE, true))
 
-        val palette = listOf(
-            0xFF000000, 0xFF0B0A09, 0xFF1A1A1A, 0xFF333333, 0xFF666666,
-            0xFF999999, 0xFFB3A58F, 0xFFD8D8D8, 0xFFF1E8D8, 0xFFFFFFFF,
-            0xFFF0A546, 0xFFFFC857, 0xFFFF7A3D, 0xFFE63946, 0xFFFF4D8D,
-            0xFFB44CFF, 0xFF6C5CE7, 0xFF3D7BFF, 0xFF00B7FF, 0xFF00E5C7,
-            0xFF2ECC71, 0xFFA3E635, 0xFFFFE600, 0xFFFF9F1C, 0xFF8B5E3C
-        ).map { it.toInt() }
-
-        for (rowColors in palette.chunked(5)) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = lp(WRAP, WRAP, 6)
-            }
-            for (c in rowColors) {
-                val sw = View(this).apply {
-                    background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(c)
-                        setStroke(dp(2), if (c == current) Color.WHITE else 0x44FFFFFF)
-                    }
-                    layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply {
-                        setMargins(dp(4), dp(4), dp(4), dp(4))
-                    }
-                    setOnClickListener { onPick(c); d.dismiss() }
-                }
-                row.addView(sw)
-            }
-            box.addView(row)
-        }
-
-        val hex = EditText(this).apply {
-            setText(String.format(Locale.ROOT, "#%06X", current and 0xFFFFFF))
-            hint = "#RRGGBB"
-            setHintTextColor(0xFF666666.toInt())
-            setTextColor(Color.WHITE)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            filters = arrayOf(InputFilter.LengthFilter(7))
-            background = rounded(0xFF1A1A1A.toInt(), 10)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = lp(MATCH, WRAP, 12)
-        }
-        box.addView(hex)
-        val err = tv("", 12, 0xFFE05555.toInt())
-        box.addView(err)
+        // Free chooser: gradient square + hue bar + hex box + one row of quick colours (see ColorPicker.kt)
+        val chooser = ColorChooserView(this, current)
+        box.addView(chooser)
 
         val actions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
+            layoutParams = lp(MATCH, WRAP, 6)
         }
         actions.addView(tv("Cancel", 15, grey).apply {
             setPadding(dp(12), dp(12), dp(12), dp(6))
             setOnClickListener { d.dismiss() }
         })
-        actions.addView(tv("Apply hex", 15, Color.WHITE, true).apply {
+        actions.addView(tv("Apply", 15, Color.WHITE, true).apply {
             setPadding(dp(16), dp(12), dp(4), dp(6))
             setOnClickListener {
-                val raw = hex.text.toString().trim()
-                try {
-                    val parsed = Color.parseColor(if (raw.startsWith("#")) raw else "#$raw")
-                    onPick(parsed or 0xFF000000.toInt())
-                    d.dismiss()
-                } catch (_: Exception) {
-                    err.text = "Use 6 hex digits, like #F0A546"
-                }
+                onPick(chooser.color)
+                d.dismiss()
             }
         })
         box.addView(actions)
-        showDialog(d, box)
+
+        val scroll = ScrollView(this).apply { addView(box) }
+        d.setContentView(scroll)
+        d.show()
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.9f).toInt(), WRAP)
     }
 
     private fun pickFont() {
