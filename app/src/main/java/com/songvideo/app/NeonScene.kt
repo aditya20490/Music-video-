@@ -94,6 +94,7 @@ class NeonScene(
         const val SHAFT_Y0 = 280f
 
         const val FADE_IN_MS = 2200f
+        const val PULSE_BASE = 14
     }
 
     private val sc = w / DW
@@ -134,6 +135,13 @@ class NeonScene(
     private val shaft: Bitmap = makeShaft()
     private val halo: Bitmap = makeHalo()
     private val haloPad = 120f
+    // Speed: the halo and the shafts are stretched to their final pixel size ONCE here, so a frame only blits them 1:1
+    // (the stretching used to be redone on every frame).
+    private val haloBig: Bitmap = Bitmap.createScaledBitmap(
+        halo, ceil((CS + 2 * 120f) * sc).toInt(), ceil((CS + 2 * 120f) * sc).toInt(), true
+    )
+    private val shaftPx = arrayOfNulls<Bitmap>(NSHAFT)
+    private val addPlain = Paint().apply { xfermode = add }   // no smoothing: used for 1:1 blits only
 
     // ---- particles (fixed random start values; position = function of time)
     private val pCount = P_COUNT.sum()
@@ -190,6 +198,11 @@ class NeonScene(
             sW[i] = 44f + rnd.nextFloat() * 22f
             sBar[i] = 3 + order[i] * 4 + rnd.nextInt(3)
         }
+        for (i in 0 until NSHAFT) {
+            shaftPx[i] = Bitmap.createScaledBitmap(
+                shaft, max(2, (sW[i] * sc).roundToInt()), max(2, ceil((DH - SHAFT_Y0) * sc).toInt()), true
+            )
+        }
         buildBackground()
     }
 
@@ -240,6 +253,9 @@ class NeonScene(
             val y = vy + (DH - vy) * (kk / 6f).pow(1.8f)
             c.drawLine(0f, y, DW, y, line)
         }
+        // resting level of the beat pulse (the part that does not depend on the music) is baked in; a frame only adds the rest
+        pulseP.alpha = PULSE_BASE
+        c.drawRect(0f, 0f, DW, DH * 0.75f, pulseP)
         c.restore()
 
         dither(bgBmp)
@@ -456,19 +472,22 @@ class NeonScene(
         c.save()
         c.scale(sc, sc)
 
-        // whole-frame beat pulse (a few levels of brightness)
-        pulseP.alpha = (14 + 70 * kick).toInt()
-        c.drawRect(0f, 0f, DW, DH * 0.75f, pulseP)
+        // whole-frame beat pulse: only the music-driven part is drawn (and only when there is one)
+        val extra = (70 * kick).toInt()
+        if (extra > 0) {
+            pulseP.alpha = extra
+            c.drawRect(0f, 0f, DW, DH * 0.75f, pulseP)
+        }
+        c.restore()
 
-        // light shafts, one spectrum bar each
+        // light shafts, one spectrum bar each (pre-stretched bitmaps, drawn 1:1)
+        val shaftTop = SHAFT_Y0 * sc
         for (i in 0 until NSHAFT) {
             val lv = (0.6f * an.bar(frame, sBar[i]) + 0.4f * an.bar(frame - 1, sBar[i])).coerceIn(0f, 1f)
             val a = 0.16f + 0.84f * lv.pow(1.2f)
-            addBmp.alpha = (a * 120f).toInt()
-            rect.set(sX[i] - sW[i] / 2f, SHAFT_Y0, sX[i] + sW[i] / 2f, DH)
-            c.drawBitmap(shaft, null, rect, addBmp)
+            addPlain.alpha = (a * 120f).toInt()
+            c.drawBitmap(shaftPx[i]!!, (sX[i] - sW[i] / 2f) * sc, shaftTop, addPlain)
         }
-        c.restore()
 
         // particles: parallax layers, rising, behind the cover
         for (i in 0 until pCount) {
@@ -527,17 +546,18 @@ class NeonScene(
         val tau = 2f * PI.toFloat() * t
         val dx = 7f * sin(0.13f * tau + 0.3f) + 3f * sin(0.31f * tau + 1.7f)
         val dy = 8f * sin(0.21f * tau) + 4f * sin(0.47f * tau + 1f)
+        c.restore()
+
+        // halo behind the cover (pre-stretched, 1:1)
+        addPlain.alpha = 150
+        c.drawBitmap(haloBig, (CX + dx) * sc - haloBig.width / 2f, (CY + dy) * sc - haloBig.height / 2f, addPlain)
+
         c.save()
+        c.scale(sc, sc)
         c.translate(CX + dx, CY + dy)
-        addBmp.alpha = 150
-        val hp = haloPad + CS / 2f
-        rect.set(-hp, -hp, hp, hp)
-        c.drawBitmap(halo, null, rect, addBmp)
         rect.set(-CS / 2f, -CS / 2f, CS / 2f, CS / 2f)
         c.drawBitmap(cover, null, rect, smooth)
         c.drawRect(rect, rimP)
-        c.restore()
-
         c.restore()
 
         // fade in from 35% brightness
