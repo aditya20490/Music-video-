@@ -189,14 +189,17 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
    timestamps shifted). So a still video takes seconds, not minutes, at any resolution. The last copy is cut at the song's end.
    Before encoding, the renderer asks the chip if it can do the preset's size and fps; if not it tries the same fps at half size,
    then 30 fps (`VideoRenderer.render`, candidate list). Do not go back to encoding every frame of a still picture.
-3. MOVING scenes: several DRAWING THREADS (up to 3, depending on CPU cores) each own a separate `Scene` instance and
-   a bitmap, and draw different frames at the same time.
-4. Finished frames go into a hand-off map keyed by frame number. The encoder loop takes them strictly in order.
-   A buffer is taken BEFORE a frame number is claimed. That ordering makes a deadlock impossible. Keep it.
-5. The ARGB to YUV420 colour conversion (BT.709, limited range, matching the colour tags on the video) is split
-   into horizontal bands and run on 2-4 cores.
-6. The hardware H.264 encoder runs with `KEY_PRIORITY = 1` (not real-time, so full speed). `openEncoder` falls back to plainer
-   settings (no High profile, then fixed bitrate) if the chip refuses the best ones.
+3. MOVING scenes: several DRAWING THREADS (2 to 4, depending on CPU cores) each own a separate `Scene` instance, a bitmap and a pixel
+   array. Each thread does the WHOLE job for its frames: draw, `getPixels`, and ARGB to YUV420 colour conversion (`toYuv`, BT.709,
+   limited range, same numbers as `band`). A drawing thread that cannot get its Scene (for example out of memory) just does not join.
+4. Finished frames (small Y/U/V byte arrays, `Yuv`) go into a hand-off map keyed by frame number. The encoder loop takes them strictly
+   in order and only copies the planes into the chip's buffer (`copyCached`). A buffer is taken BEFORE a frame number is claimed.
+   That ordering makes a deadlock impossible. Keep it.
+5. The moving encoder is asked to run flat out (`KEY_PRIORITY = 1` and `KEY_OPERATING_RATE = Short.MAX_VALUE`; `openEncoder` retries
+   without the operating rate if the chip refuses it).
+6. After a moving render, the "Done" message has a line "Speed: Nx ... draw X ms, colour Y ms, encoder side waited Z%". Use it to
+   find the bottleneck before optimising: big "draw" = make the Scene cheaper; "waited" near 0 % = the chip (or the file writing) is
+   the limit, adding drawing threads will not help; large "waited" = drawing is the limit.
 7. The original compressed audio samples are copied into the MP4 interleaved with the video (through `AndroidMux` for AAC, `Mp4Writer` for MP3).
 
 ### Rules every Scene must follow (the pipeline depends on them)
@@ -218,6 +221,8 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
 - Avoid per-frame full-screen effects: blur (`MaskFilter`), shadows (`setShadowLayer`), large rotated or scaled bitmaps,
   `saveLayer` on big areas, full-screen translucent overlays. Bake them into the static bitmap or use cheap vector approximations.
 - Pre-scale bitmaps to their final on-screen size in `init`.
+  (Neon does this for its halo and light shafts and draws them 1:1 with a no-smoothing paint. Also bake the constant part of any
+  per-frame overlay into the static bitmap and only draw the music-driven rest, skipping it when it is zero.)
 - Never run FFT or any audio analysis in a Scene. Read `Analysis`.
 - If a preset does not read `Analysis`, set `needsAnalysis = false` in its `PresetDef`.
 - Memory: every drawing thread holds one Scene plus one video-size bitmap (about 8 MB at 1080p). Keep each Scene's static bitmaps small.
