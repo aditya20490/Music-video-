@@ -56,9 +56,14 @@ the owner pastes the build log and Claude fixes it.
 - `Scene.kt`: the `Scene` interface (`draw`, `isStatic`), `SongInfo`, `LyricParser` (plain text or LRC), `squareCrop`, `fontFor`.
 - `DeckScene.kt`: preset "Deck" (cassette player, lyrics, spectrum, VU). Template for MOVING presets.
 - `NeonScene.kt`: preset "Neon glow" (floating cover, glowing title + artist, mirrored spectrum waveform, rising particles in 3
-  parallax layers, light shafts driven by spectrum bars, faint perspective grid, no lyrics). Design space 1112 x 624 (the reference video).
+  parallax layers (the cover only floats slowly; it must NOT pulse or change size: the owner dislikes that), light shafts driven by spectrum bars, faint perspective grid, no lyrics). Design space 1112 x 624 (the reference video).
   The reference video's audio was silent, so which bar drives what (waveform envelope, shafts, kick dip of the cover) is our own design.
   Tuning knobs are the named constants at the top (`P_SPEED`, `P_COUNT`, `WAVE_AMP`, `FADE_IN_MS`, ...).
+- `CoverPalette.kt`: the colour recognizer `coverPalette(cover, baseStyle)`. Finds the cover's main hue (ignores black / white / grey) and
+  returns a Style with matching bg, accent, title, artist, waveform colours (greyscale cover = neutral grey-white). A preset opts in with
+  `PresetDef.autoColorOption = true` and `Style.autoColors = true` as default; it must then call `coverPalette` itself when `st.autoColors`
+  (Neon does, in its constructor). The edit screen shows a "Match colours to cover art" row: On hides the colour rows; Off shows them,
+  starting from the colours the cover gave.
 - `ColorPicker.kt`: the free colour chooser (gradient square + hue bar + hex box + one row of quick colours). EVERY colour row of the song maker goes
   through `MainActivity.pickColor`, which shows it (the compilation screen has its own pad). Do not go back to fixed swatches only.
 - `CoverScene.kt`: the three cover-art presets (blurred sides, solid-colour sides, square cover only). Template for STATIC presets.
