@@ -52,7 +52,7 @@ private fun nxStep(e0: Float, e1: Float, x: Float): Float {
  */
 class NeonScene(
     private val info: SongInfo,
-    private val st: Style,
+    stIn: Style,
     private val an: Analysis,
     durationMs: Long,
     private val w: Int,
@@ -97,10 +97,12 @@ class NeonScene(
     }
 
     private val sc = w / DW
+    private val cover: Bitmap = squareCrop(info.cover, ceil(CS * sc).toInt())
+    // colour recognizer: with autoColors on, every colour is derived from the cover art
+    private val st: Style = if (stIn.autoColors) coverPalette(cover, stIn) else stIn
     private val font = fontFor(st)
 
     private val bgBmp: Bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    private val cover: Bitmap = squareCrop(info.cover, ceil(CS * sc).toInt())
 
     private val add = PorterDuffXfermode(PorterDuff.Mode.ADD)
     private val smooth = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -521,15 +523,13 @@ class NeonScene(
         c.drawPath(path, glowP)
         c.drawPath(path, coreP)
 
-        // cover: slow float + a small dip on every kick
+        // cover: slow float only (no size change, no kick)
         val tau = 2f * PI.toFloat() * t
         val dx = 7f * sin(0.13f * tau + 0.3f) + 3f * sin(0.31f * tau + 1.7f)
-        val dy = 8f * sin(0.21f * tau) + 4f * sin(0.47f * tau + 1f) + 6f * kick
-        val s = 1f - 0.035f * kick
+        val dy = 8f * sin(0.21f * tau) + 4f * sin(0.47f * tau + 1f)
         c.save()
         c.translate(CX + dx, CY + dy)
-        c.scale(s, s)
-        addBmp.alpha = (130 + 125 * kick).toInt()
+        addBmp.alpha = 150
         val hp = haloPad + CS / 2f
         rect.set(-hp, -hp, hp, hp)
         c.drawBitmap(halo, null, rect, addBmp)
