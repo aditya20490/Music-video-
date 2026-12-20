@@ -55,6 +55,12 @@ the owner pastes the build log and Claude fixes it.
 - `Presets.kt`: `Style` (colours and font), `PresetDef` (see section 4) and the `PRESETS` list.
 - `Scene.kt`: the `Scene` interface (`draw`, `isStatic`), `SongInfo`, `LyricParser` (plain text or LRC), `squareCrop`, `fontFor`.
 - `DeckScene.kt`: preset "Deck" (cassette player, lyrics, spectrum, VU). Template for MOVING presets.
+- `NeonScene.kt`: preset "Neon glow" (floating cover, glowing title + artist, mirrored spectrum waveform, rising particles in 3
+  parallax layers, light shafts driven by spectrum bars, faint perspective grid, no lyrics). Design space 1112 x 624 (the reference video).
+  The reference video's audio was silent, so which bar drives what (waveform envelope, shafts, kick dip of the cover) is our own design.
+  Tuning knobs are the named constants at the top (`P_SPEED`, `P_COUNT`, `WAVE_AMP`, `FADE_IN_MS`, ...).
+- `ColorPicker.kt`: the free colour chooser (gradient square + hue bar + hex box + one row of quick colours). EVERY colour row of the song maker goes
+  through `MainActivity.pickColor`, which shows it (the compilation screen has its own pad). Do not go back to fixed swatches only.
 - `CoverScene.kt`: the three cover-art presets (blurred sides, solid-colour sides, square cover only). Template for STATIC presets.
 - `AudioAnalyzer.kt`: `Analysis` (96 spectrum bars per frame, VU levels in dB per frame, 0 = scale centre), FFT, decoder.
 - `TagReader.kt`: embedded lyrics (MP3 ID3 USLT, M4A lyr atom) and the embedded cover picture (MP3 ID3 APIC, M4A covr atom),
@@ -71,7 +77,7 @@ the owner pastes the build log and Claude fixes it.
 - Build files: `.github/workflows/build.yml`, `settings.gradle.kts`, `build.gradle.kts`, `gradle.properties`,
   `app/build.gradle.kts`, `app/src/main/AndroidManifest.xml`. Debug-signed APK. minSdk 29. Gradle 8.9, AGP 8.5.2, Kotlin 1.9.24, Java 17.
 
-Current presets: Deck, Cover + blurred sides (4K), Square cover only (1:1, 2160x2160), Cover + solid colour sides (4K).
+Current presets: Deck, Cover + blurred sides (4K), Square cover only (1:1, 2160x2160), Cover + solid colour sides (4K), Neon glow (1080p, 30 fps).
 The three cover presets show only the cover and a background (no text, lyrics or bars) and use a 900/1080 cover size
 (`COVER_FRAC` in `CoverScene.kt`). They are all 60 fps. The cover is cut to a square of up to the frame's short side (2160),
 so it stays sharp; Deck still uses the 1080 cap (`squareCrop(info.cover)` default).
@@ -94,14 +100,18 @@ so it stays sharp; Deck still uses the 1080 cap (`squareCrop(info.cover)` defaul
             width = 1920, height = 1080      // video size, even numbers (default 1920x1080)
         ) { info, st, an, dur, w, h, stereo -> NameScene(info, st, an, dur, w, h, stereo) }
 
-   Role ids: bg, accent, title, artist, lyricOn, lyricOff. Their labels are in `MainActivity.fields`.
+   Role ids: bg, accent, title, artist, lyricOn, lyricOff (these six are `ALL_ROLES`), plus `wave` (waveform line, used only by Neon:
+   it is NOT in `ALL_ROLES`, so a preset must list it itself; `Style.wave` has a default value). Labels are in `MainActivity.fields`.
    Take default colours from the reference image. Add a new role only if really needed, and then update `Style`,
    `ALL_ROLES` (it must stay the first declaration in Presets.kt) and `MainActivity.fields` together.
 4. Nothing else is needed. The preview, the picker (scrolls when long) and the renderer pick the preset up automatically.
 5. Reuse helpers: lyrics (`LyricParser`, DeckScene's wrap-and-fit code that never cuts a line), fonts (`fontFor(st)`),
    cover (`squareCrop(info.cover)`), spectrum (`an.bar(frame, i)`), VU (`an.vl(frame)`, `an.vr(frame)`,
    frame = `tMs * an.fps / 1000`).
-6. Never cut off long text. Wrap it, shrink it, and only as a last resort ellipsize.
+6. Moving presets that look "glowing": never use `setShadowLayer` or a blur in `draw`. Pre-render soft sprites (halo, streak, shaft) once in
+   `init`, draw them with a `PorterDuff.Mode.ADD` paint, and drive their alpha from the spectrum. Particles are a pure function of time
+   (`y = start - speed * t` wrapped), so frames can be drawn on several threads in any order.
+7. Never cut off long text. Wrap it, shrink it, and only as a last resort ellipsize.
 
 Skeleton of a MOVING preset:
 
