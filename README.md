@@ -202,6 +202,20 @@ A 3-minute song is about 5,400 frames. Every millisecond saved per frame saves a
    the limit, adding drawing threads will not help; large "waited" = drawing is the limit.
 7. The original compressed audio samples are copied into the MP4 interleaved with the video (through `AndroidMux` for AAC, `Mp4Writer` for MP3).
 
+### Rendering in the background (`RenderService.kt`)
+
+Both screens (`MainActivity` and `CompilationActivity`) start a foreground service (type dataSync) before they start the render thread.
+The service renders nothing: it only keeps the app process "important" (so Android does not freeze or kill it when the person leaves
+the app or the screen turns off), shows a progress notification, and holds a partial CPU wake lock (so the render does not slow down
+with the screen off). The render threads are the same as before.
+- Screen code: `RenderService.begin(appCtx, title)` before the thread, `RenderService.progress(appCtx, stage, pct)` in the progress
+  callback, `RenderService.end(appCtx, ok, text, uri)` when done or failed. Always pass `applicationContext` (the screen may be gone).
+- `RenderService.busy` blocks a second render from starting while one is still running (they share cache files).
+- The Back button during a render now sends the app to the background (`moveTaskToBack`) instead of refusing.
+- Manifest: FOREGROUND_SERVICE, FOREGROUND_SERVICE_DATA_SYNC, POST_NOTIFICATIONS, WAKE_LOCK and the `<service>` entry. Android 13+ asks for
+  notification permission when Create is tapped; a "no" does not stop the render (only the notification is hidden).
+- Do not move rendering into the service's own thread or change the drawing pipeline for this. Keep it as a keep-alive only.
+
 ### Rules every Scene must follow (the pipeline depends on them)
 
 - `draw(c, tMs)` must be a PURE function of `tMs` (and the read-only `Analysis`). Frames are drawn on different threads
