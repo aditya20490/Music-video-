@@ -230,25 +230,25 @@ class MainActivity : Activity() {
             col.addView(sizeRow())
         }
 
-        val shown = fields.filter { it.id in preset.roles }
-        if (shown.isNotEmpty()) {
-            col.addView(section("COLORS"))
-            for (f in shown) col.addView(colorRow(f))
-        }
+        val autoOpt = preset.autoColorOption
+        val shown = if (autoOpt && style.autoColors) emptyList() else fields.filter { it.id in preset.roles }
+        if (autoOpt || shown.isNotEmpty()) col.addView(section("COLORS"))
+        if (autoOpt) col.addView(autoRow())
+        for (f in shown) col.addView(colorRow(f))
 
         if (preset.usesFont) {
             col.addView(section("FONT"))
             col.addView(fontRow())
         }
 
-        if (shown.isNotEmpty() || preset.usesFont) {
+        if (shown.isNotEmpty() || preset.usesFont || autoOpt) {
             col.addView(tv("Reset to default", 13, grey).apply {
                 paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
                 setPadding(0, dp(16), 0, dp(6))
                 setOnClickListener {
                     if (!rendering) {
                         style = PRESETS[presetIdx].defaults
-                        applyStyleToViews()
+                        if (PRESETS[presetIdx].autoColorOption) showEdit() else applyStyleToViews()
                     }
                 }
             })
@@ -310,6 +310,21 @@ class MainActivity : Activity() {
                 sw.background = swatchDrawable(c)
                 refreshPreview()
             }
+        }
+        return row
+    }
+
+    /** "Match colours to cover art": On = colours come from the cover (colour rows hidden). Off = pick them by hand,
+     *  starting from the colours the cover gave. */
+    private fun autoRow(): View {
+        val row = rowBase()
+        row.addView(labelCell("Match colours to cover art"))
+        row.addView(tv(if (style.autoColors) "On" else "Off", 14, if (style.autoColors) Color.WHITE else grey, style.autoColors))
+        row.setOnClickListener {
+            if (rendering) return@setOnClickListener
+            style = if (style.autoColors) coverPalette(info?.cover, style).copy(autoColors = false)
+            else style.copy(autoColors = true)
+            showEdit()
         }
         return row
     }
