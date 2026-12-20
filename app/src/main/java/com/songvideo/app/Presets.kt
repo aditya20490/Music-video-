@@ -13,7 +13,8 @@ data class Style(
     val font: String = "cond",
     val fontPath: String = "",
     val fontName: String = "",
-    val wave: Int = 0xFFA2A8EE.toInt()   // waveform line (only presets that list "wave" in roles use it)
+    val wave: Int = 0xFFA2A8EE.toInt(),   // waveform line (only presets that list "wave" in roles use it)
+    val autoColors: Boolean = false       // true = colours come from the cover art (CoverPalette.kt), the colour rows are hidden
 )
 
 /**
@@ -34,6 +35,7 @@ class PresetDef(
     val usesFont: Boolean = true,
     val usesLyrics: Boolean = true,
     val needsAnalysis: Boolean = true,
+    val autoColorOption: Boolean = false, // show the "Match colours to cover art" switch (the preset must honour Style.autoColors)
     val width: Int = 1920,
     val height: Int = 1080,
     val fps: Int = 30,
@@ -90,9 +92,11 @@ val PRESETS = listOf(
             lyricOn = 0xFFFFFFFF.toInt(),   // not used by this preset
             lyricOff = 0xFF808080.toInt(),  // not used by this preset
             font = "sans",
-            wave = 0xFFA2A8EE.toInt()
+            wave = 0xFFA2A8EE.toInt(),
+            autoColors = true
         ),
         roles = setOf("bg", "accent", "title", "artist", "wave"),
-        usesLyrics = false
+        usesLyrics = false,
+        autoColorOption = true
     ) { info, st, an, dur, w, h, stereo -> NeonScene(info, st, an, dur, w, h, stereo) }
 )
