@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 
 object VideoRenderer {
@@ -35,14 +36,19 @@ object VideoRenderer {
     /** One encoded video sample, kept in memory so it can be written many times. */
     private class Sample(val data: ByteArray, val ptsUs: Long, val flags: Int)
 
+    /** One finished frame in video colours (Y, U, V planes without row padding), made by a drawing thread. */
+    private class Yuv(w: Int, h: Int) {
+        val planes = arrayOf(ByteArray(w * h), ByteArray((w / 2) * (h / 2)), ByteArray((w / 2) * (h / 2)))
+    }
+
     /** Drawing threads drop finished frames here (by frame number); the encoder loop picks them up in order. */
     private class Handoff {
         private val lock = ReentrantLock()
         private val cond = lock.newCondition()
-        private val map = HashMap<Int, IntArray>()
+        private val map = HashMap<Int, Yuv>()
         private var error: Throwable? = null
 
-        fun put(i: Int, px: IntArray) {
+        fun put(i: Int, px: Yuv) {
             lock.lock()
             try {
                 map[i] = px
@@ -62,7 +68,7 @@ object VideoRenderer {
             }
         }
 
-        fun take(i: Int): IntArray {
+        fun take(i: Int): Yuv {
             lock.lock()
             try {
                 while (true) {
@@ -240,6 +246,7 @@ object VideoRenderer {
             val workers = Executors.newFixedThreadPool(nConv)
             pool = workers
             val bi = MediaCodec.BufferInfo()
+            var speedNote = ""
 
             if (isStatic) {
                 // ---------------------------------------------------------------------------------
@@ -324,32 +331,55 @@ object VideoRenderer {
             } else {
                 // ---------------------------------------------------------------------------------
                 // MOVING PRESET. Several drawing threads, each with its own Scene, draw different frames at
-                // the same time. Colour conversion is split over several cores. The encoder loop below
+                // the same time, and also convert them to video colours. The encoder loop below
                 // takes the frames strictly in order.
                 // ---------------------------------------------------------------------------------
-                val nDraw = ((cores - 2) / 2).coerceIn(1, 3)
-                val rows = Array(nConv) { ByteArray(vw) }
+                // Each drawing thread now does the whole job for its frames: draw, read the pixels, convert to video
+                // colours. The encoder loop only copies the finished planes into the chip's buffer.
+                val nDraw = when {
+                    cores >= 8 -> 4
+                    cores >= 6 -> 3
+                    cores >= 4 -> 2
+                    else -> 1
+                }
                 val poolSize = nDraw + 3
-                val free = ArrayBlockingQueue<IntArray>(maxOf(1, poolSize))
-                repeat(poolSize) { free.put(IntArray(vw * vh)) }
+                val free = ArrayBlockingQueue<Yuv>(maxOf(1, poolSize))
+                repeat(poolSize) { free.put(Yuv(vw, vh)) }
                 val hand = Handoff()
                 val nextIdx = AtomicInteger(0)
+                val drawNs = AtomicLong(0)
+                val convNs = AtomicLong(0)
+                var waitNs = 0L
+                val loopStart = System.nanoTime()
 
                 for (d in 0 until nDraw) {
                     val firstScene = if (d == 0) sceneOk else null
                     val th = Thread {
                         try {
-                            val sc = firstScene ?: preset.create(info, style, an, durMs, vw, vh, stereo)
+                            // The first drawer already has its scene. If a later one cannot be built (for example not enough
+                            // memory), it simply does not join: the others carry on.
+                            val sc: Scene = firstScene ?: try {
+                                preset.create(info, style, an, durMs, vw, vh, stereo)
+                            } catch (t: Throwable) {
+                                return@Thread
+                            }
                             val bmp = Bitmap.createBitmap(vw, vh, Bitmap.Config.ARGB_8888)
                             val canvas = Canvas(bmp)
+                            val px = IntArray(vw * vh)
                             while (true) {
                                 // Take a buffer BEFORE claiming a frame number. This ordering makes a deadlock impossible.
-                                val px = free.take()
+                                val yuv = free.take()
                                 val f = nextIdx.getAndIncrement()
-                                if (f >= total) { free.offer(px); break }
+                                if (f >= total) { free.offer(yuv); break }
+                                val t0 = System.nanoTime()
                                 sc.draw(canvas, (f * 1_000_000L / fps) / 1000)
+                                val t1 = System.nanoTime()
                                 bmp.getPixels(px, 0, vw, 0, 0, vw, vh)
-                                hand.put(f, px)
+                                toYuv(px, vw, vh, yuv.planes)
+                                val t2 = System.nanoTime()
+                                drawNs.addAndGet(t1 - t0)
+                                convNs.addAndGet(t2 - t1)
+                                hand.put(f, yuv)
                             }
                         } catch (t: Throwable) {
                             hand.fail(t)
@@ -374,9 +404,11 @@ object VideoRenderer {
                                 inputDone = true
                             } else {
                                 val tUs = fed * 1_000_000L / fps
-                                val px = hand.take(fed)
-                                convert(workers, nConv, rows, e.getInputImage(ii)!!, px, vw, vh)
-                                free.offer(px)
+                                val w0 = System.nanoTime()
+                                val yuv = hand.take(fed)
+                                waitNs += System.nanoTime() - w0
+                                copyCached(workers, nConv, e.getInputImage(ii)!!, yuv.planes, vw, vh)
+                                free.offer(yuv)
                                 e.queueInputBuffer(ii, 0, vw * vh * 3 / 2, tUs, 0)
                                 fed++
                                 if (fed % 15 == 0) onProgress("Rendering$note", 15 + fed * 84 / total)
@@ -405,17 +437,28 @@ object VideoRenderer {
                         if (bi.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) { outDone = true; break }
                     }
                 }
+
+                // Where the time went, so the next round of tuning can aim at the real bottleneck.
+                val wallMs = (System.nanoTime() - loopStart) / 1_000_000L
+                val fr = total.coerceAtLeast(1)
+                val x = if (wallMs > 0) durMs.toDouble() / wallMs else 0.0
+                speedNote = String.format(
+                    java.util.Locale.ROOT,
+                    "\nSpeed: %.1fx (video made in %d s). Per frame: draw %d ms, colour %d ms, %d drawing threads, encoder side waited %d%%",
+                    x, wallMs / 1000, drawNs.get() / fr / 1_000_000L, convNs.get() / fr / 1_000_000L, nDraw,
+                    if (wallMs > 0) (waitNs / 1_000_000L * 100 / wallMs).toInt() else 0
+                )
             }
 
             pumpAudio(Long.MAX_VALUE)
             onProgress("Finishing", 100)
             val got = "${vw}x$vh at $fps fps" + (if (usedMime == HEVC) " (H.265)" else "")
             val gotRequested = (vw == baseW && vh == baseH) || (usedMime == HEVC && vw == hbW && vh == hbH)
-            if (gotRequested) return got
+            if (gotRequested) return got + speedNote
             val reasons = ArrayList<String>()
             why["$AVC ${baseW}x$baseH"]?.let { reasons.add("H.264: $it") }
             if (chipH != null) why["$HEVC ${hbW}x$hbH"]?.let { reasons.add("H.265: $it") }
-            return "$got\n${baseW}x$baseH was not possible. " + (if (reasons.isEmpty()) "The video chip refused it." else reasons.joinToString(". "))
+            return "$got\n${baseW}x$baseH was not possible. " + (if (reasons.isEmpty()) "The video chip refused it." else reasons.joinToString(". ")) + speedNote
         } finally {
             for (t in drawers) { try { t.interrupt() } catch (_: Throwable) {} }
             try { pool?.shutdownNow() } catch (_: Throwable) {}
@@ -478,11 +521,13 @@ object VideoRenderer {
             }
 
             // attempts: (use High profile, use variable bitrate)
-            val attempts = if (!still) listOf(Pair(false, false))
-            else if (mime == AVC) listOf(Pair(true, true), Pair(false, true), Pair(false, false))
-            else listOf(Pair(false, true), Pair(false, false))
+            // third value: ask the chip to run as fast as it can (KEY_OPERATING_RATE). Moving videos only; if a chip
+            // refuses it, the next attempt is the same without it.
+            val attempts = if (!still) listOf(Triple(false, false, true), Triple(false, false, false))
+            else if (mime == AVC) listOf(Triple(true, true, false), Triple(false, true, false), Triple(false, false, false))
+            else listOf(Triple(false, true, false), Triple(false, false, false))
             var last: Throwable? = null
-            for ((useHigh, useVbr) in attempts) {
+            for ((useHigh, useVbr, fastRate) in attempts) {
                 if (useHigh && highLevel < 0) continue
                 if (useVbr && !vbrOk) continue
                 try {
@@ -495,6 +540,7 @@ object VideoRenderer {
                     fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                     fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
                     fmt.setInteger(MediaFormat.KEY_PRIORITY, 1) // 1 = "not real-time": the chip may work at full speed
+                    if (fastRate) fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                     if (still) {
                         fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // frames stay in order, so the piece can be copied safely
                         if (useVbr) fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
@@ -582,23 +628,39 @@ object VideoRenderer {
         for (f in pool.invokeAll(tasks)) f.get()
     }
 
-    /** Splits the frame into horizontal bands and converts them on several cores at once. */
-    private fun convert(pool: ExecutorService, n: Int, rows: Array<ByteArray>, img: Image, px: IntArray, w: Int, h: Int) {
-        val yP = img.planes[0]; val uP = img.planes[1]; val vP = img.planes[2]
-        val yRs = yP.rowStride; val yPs = yP.pixelStride
-        val uRs = uP.rowStride; val uPs = uP.pixelStride
-        val vRs = vP.rowStride; val vPs = vP.pixelStride
-        val tasks = ArrayList<Callable<Unit>>(n)
-        for (b in 0 until n) {
-            val c0 = (h / 2) * b / n
-            val c1 = (h / 2) * (b + 1) / n
-            val yb = yP.buffer.duplicate()
-            val ub = uP.buffer.duplicate()
-            val vb = vP.buffer.duplicate()
-            val yRow = rows[b]
-            tasks.add(Callable<Unit> { band(yb, ub, vb, yRs, yPs, uRs, uPs, vRs, vPs, px, c0, c1, yRow, w) })
+    /**
+     * ARGB -> YUV420 for a whole frame into plain byte arrays (BT.709, limited range). Same numbers as [band], but written
+     * for plain arrays: each 2x2 block of pixels is read once and gives 4 Y values, one U and one V.
+     * Runs inside each drawing thread, so no cores sit waiting for each other.
+     */
+    private fun toYuv(px: IntArray, w: Int, h: Int, planes: Array<ByteArray>) {
+        val ya = planes[0]; val ua = planes[1]; val va = planes[2]
+        val cw = w / 2
+        for (j in 0 until h / 2) {
+            val r0 = 2 * j * w
+            val r1 = r0 + w
+            var o = j * cw
+            var i = 0
+            while (i < w) {
+                val p00 = px[r0 + i]; val p01 = px[r0 + i + 1]
+                val p10 = px[r1 + i]; val p11 = px[r1 + i + 1]
+                val r00 = (p00 shr 16) and 255; val g00 = (p00 shr 8) and 255; val b00 = p00 and 255
+                val r01 = (p01 shr 16) and 255; val g01 = (p01 shr 8) and 255; val b01 = p01 and 255
+                val r10 = (p10 shr 16) and 255; val g10 = (p10 shr 8) and 255; val b10 = p10 and 255
+                val r11 = (p11 shr 16) and 255; val g11 = (p11 shr 8) and 255; val b11 = p11 and 255
+                ya[r0 + i] = (((47 * r00 + 157 * g00 + 16 * b00 + 128) shr 8) + 16).toByte()
+                ya[r0 + i + 1] = (((47 * r01 + 157 * g01 + 16 * b01 + 128) shr 8) + 16).toByte()
+                ya[r1 + i] = (((47 * r10 + 157 * g10 + 16 * b10 + 128) shr 8) + 16).toByte()
+                ya[r1 + i + 1] = (((47 * r11 + 157 * g11 + 16 * b11 + 128) shr 8) + 16).toByte()
+                val r = (r00 + r01 + r10 + r11) shr 2
+                val g = (g00 + g01 + g10 + g11) shr 2
+                val b = (b00 + b01 + b10 + b11) shr 2
+                ua[o] = (((-26 * r - 87 * g + 112 * b + 128) shr 8) + 128).toByte()
+                va[o] = (((112 * r - 102 * g - 10 * b + 128) shr 8) + 128).toByte()
+                o++
+                i += 2
+            }
         }
-        for (f in pool.invokeAll(tasks)) f.get()
     }
 
     /** ARGB -> YUV420 (BT.709, limited range, same as the colour tags on the video) for chroma rows c0 until c1. */
