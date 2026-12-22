@@ -31,7 +31,8 @@ the owner pastes the build log and Claude fixes it.
    `Mp4Writer.kt`, because Android's muxer refuses MP3: the MP3 frames are copied in byte for byte and stored as MPEG audio
    (esds object type 0x6B, or 0x69 for 24/22.05/16 kHz). FLAC, WAV and OGG are still not supported (clear message in the app).
    Supporting them would need a re-encode, so ask the owner first.
-2. App UI is pure black (#000000), including status and navigation bars.
+2. App UI is pure black (#000000), including status and navigation bars. Build every screen with the UI kit in `Ui.kt` (section 3b), so the
+   whole app keeps one look. Do not go back to plain `Button` / `Dialog` boxes.
 3. Presets are horizontal 1920x1080, 30 fps by default. The global ratio chooser (1:1, 9:16, 16:9) was removed on purpose.
    A preset may still define its own size and speed (`PresetDef.width/height/fps`, even numbers). The three cover presets ask for
    3840x2160 at 60 fps, the square one for 2160x2160 at 60 fps (the owner compared with CapCut and wants the same crispness).
@@ -49,9 +50,12 @@ the owner pastes the build log and Claude fixes it.
 
 ## 3. Project map (all code in `app/src/main/java/com/songvideo/app/`)
 
-- `MainActivity.kt`: UI. Home screen ("Choose song") and edit screen (live preview in the preset's aspect ratio,
-  preset picker dialog, colour rows, font row, "Create video"). Only the rows a preset declares are shown.
-  Changing preset rebuilds the screen. The preview is drawn at 1280 px wide from `Analysis.demo()` at 35% of the song.
+- `Ui.kt`: the UI kit (section 3b). Colours, icons, switch, cards, rows, chips, bottom sheets and the bottom "Create" bar.
+- `MainActivity.kt`: UI. Home screen (two big cards: Song video, Compilation video) and edit screen: top bar, a preview that stays pinned
+  (live, in the preset's aspect ratio), then a scrolling list: song card, style chips (presets), colour rows, font row, reset link, and a fixed
+  bottom bar (`Ui.RenderDock`) that shows Create / progress / result. Only the rows a preset declares are shown.
+  Changing preset rebuilds the screen. Colour, font and size pickers are bottom sheets (`ui.sheet`). The preview is drawn at 1280 px wide
+  from `Analysis.demo()` at 35% of the song.
 - `Presets.kt`: `Style` (colours and font), `PresetDef` (see section 4) and the `PRESETS` list.
 - `Scene.kt`: the `Scene` interface (`draw`, `isStatic`), `SongInfo`, `LyricParser` (plain text or LRC), `squareCrop`, `fontFor`.
 - `DeckScene.kt`: preset "Deck" (cassette player, lyrics, spectrum, VU). Template for MOVING presets.
@@ -86,6 +90,21 @@ Current presets: Deck, Cover + blurred sides (4K), Square cover only (1:1, 2160x
 The three cover presets show only the cover and a background (no text, lyrics or bars) and use a 900/1080 cover size
 (`COVER_FRAC` in `CoverScene.kt`). They are all 60 fps. The cover is cut to a square of up to the frame's short side (2160),
 so it stays sharp; Deck still uses the 1080 cap (`squareCrop(info.cover)` default).
+
+## 3b. UI kit (`Ui.kt`) and app look
+
+- All UI is built in code (no layout xml). `Ui(ctx)` gives the builders: `appBar`, `sectionLabel`, `group()` (a card whose rows have thin
+  dividers), `row` (icon tile + label + value + arrow), `colorRow` (swatch + hex), `switchRow` (animated `ToggleView`), `chip` / `chipsRow`,
+  `inputRow`, `primaryButton` (violet to blue pill), `secondaryButton`, `linkButton`, `sheet(title)` + `option(...)` (bottom sheets),
+  and `renderDock(...)` (the fixed bottom bar: `idle()`, `rendering()`, `finished(ok, title, detail)`).
+- Colours are in `UiColors` (base `BG` is pure black). Icons are drawn by `IconDrawable` (ids in `Ic`). To add an icon add an id and a `when` branch.
+- Rules: new screens use these builders; pickers are bottom sheets, never centre dialogs; the Create / progress / result area is always a
+  `RenderDock`; activities keep `bar`, `status`, `btnCreate`, `btnOpen` pointing at the dock's views and call `dock.rendering()` and
+  `dock.finished(...)` from `create()`. Do not add manual fields to the song screen (tags are read automatically).
+- Resources (the only xml in the app): `res/values/themes.xml` (`AppTheme`, black window so there is no white flash), the adaptive icon
+  `res/mipmap-anydpi-v26/ic_launcher.xml` + `ic_launcher_round.xml`, `res/drawable/ic_launcher_background.xml` (gradient) and
+  `ic_launcher_foreground.xml` (white note). The manifest points at them (`android:icon`, `roundIcon`, `theme`).
+- Not compiled or run by Claude in chat. After a build, look at every screen once on a phone (small and large) and report what looks off.
 
 ## 4. How to add a new preset
 
@@ -148,7 +167,7 @@ Completely separate from the song maker: own screen, own presets list, own rende
 `Scene`, `VideoRenderer` in compilation code, and no compilation code in those).
 
 - Screen (`CompilationActivity`): photo, title texts (3 title lines + header text, any may be empty = hidden), song list
-  (add up to 15, move up / down, remove, tap a name to rename), colour rows with a gradient colour pad + hex + quick colours,
+  (add up to 15, move up / down, remove, tap a name to rename), colour rows that open a gradient colour sheet (pad + hex + quick colours),
   title font and list font (built-in or own .ttf/.otf), video size (4K or Full HD), preview (1280 px), Create.
 - The song names in the list come from the title tag (file name if none) and can be renamed. Cover art, artist and lyrics of the
   songs are NOT used. The only picture is the user's photo.
