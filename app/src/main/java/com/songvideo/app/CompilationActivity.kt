@@ -42,6 +42,7 @@ import android.view.Window
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -185,6 +186,8 @@ class CompilationActivity : Activity() {
     private var status: TextView? = null
     private var btnCreate: Button? = null
     private var btnOpen: Button? = null
+    private var dock: Ui.RenderDock? = null
+    private val ui by lazy { Ui(this) }
     private var songsBox: LinearLayout? = null
     private var songsInfo: TextView? = null
     private var audioNote: TextView? = null
@@ -269,195 +272,150 @@ class CompilationActivity : Activity() {
 
     // ------------------------------------------------------------------ the screen
 
+    private fun backFromMain() {
+        if (rendering) {
+            toast("Still rendering. It keeps going in the background")
+            moveTaskToBack(true)
+        } else {
+            finish()
+        }
+    }
+
     private fun showMain() {
         swatchUpdaters.clear()
         val preset = COMP_PRESETS[presetIdx]
 
-        val scroll = ScrollView(this).apply {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
             fitsSystemWindows = true
+        }
+        root.addView(ui.appBar("Compilation video") { backFromMain() })
+
+        val scroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(MATCH, 0, 1f)
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(48))
+            setPadding(dp(16), dp(2), dp(16), dp(28))
         }
         scroll.addView(col)
+        root.addView(scroll)
 
-        col.addView(tv("Compilation video", 22, Color.WHITE, true))
-        col.addView(tv("One photo, up to $COMP_MAX_SONGS songs, one video.", 13, grey).apply { setPadding(0, dp(2), 0, 0) })
-        col.addView(tv("Back to song video", 13, Color.WHITE).apply {
-            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
-            setPadding(0, dp(8), 0, dp(8))
-            setOnClickListener { if (!rendering) finish() }
-        })
-
+        // ---- preview
         val pw = resources.displayMetrics.widthPixels - dp(32)
-        val pv = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_XY
-            background = rounded(0xFF0A0A0A.toInt(), 10)
+        val pvFrame = FrameLayout(this).apply {
+            background = ui.fill(0xFF050507.toInt(), 16, UiColors.LINE)
             clipToOutline = true
-            layoutParams = lp(MATCH, pw * preset.height / preset.width, 6)
+            layoutParams = ui.lp(MATCH, pw * preset.height / preset.width, 0, 4)
         }
+        val pv = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        pvFrame.addView(pv, FrameLayout.LayoutParams(MATCH, MATCH))
         preview = pv
-        col.addView(pv)
+        col.addView(pvFrame)
 
         // ---- photo
-        col.addView(section("PHOTO"))
-        val photoRow = rowBase()
-        val pvl = tv(if (photoName.isEmpty()) "Choose" else photoName, 14, grey).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(180)
+        col.addView(ui.sectionLabel("PHOTO"))
+        val photoG = ui.group()
+        val pr = ui.row(Ic.IMAGE, 0xFFFF7AB6.toInt(), "Photo (left side)", if (photoName.isEmpty()) "Choose" else photoName) {
+            if (!rendering) pickPhoto()
         }
-        photoValue = pvl
-        photoRow.addView(labelCell("Photo (left side)"))
-        photoRow.addView(pvl)
-        photoRow.setOnClickListener { if (!rendering) pickPhoto() }
-        col.addView(photoRow)
+        photoValue = pr.value
+        photoG.add(pr.root)
+        col.addView(photoG.card)
 
         // ---- title texts
-        col.addView(section("TEXT (LEAVE EMPTY TO HIDE)"))
-        col.addView(textField("Title, small line 1", style.line1) { style = style.copy(line1 = it); schedulePreview() })
-        col.addView(textField("Title, small line 2", style.line2) { style = style.copy(line2 = it); schedulePreview() })
-        col.addView(textField("Title, big line", style.line3) { style = style.copy(line3 = it); schedulePreview() })
-        col.addView(textField("Header above the songs", style.header) { style = style.copy(header = it); schedulePreview() })
+        col.addView(ui.sectionLabel("TITLE TEXT"))
+        val textG = ui.group()
+        textG.add(ui.inputRow("Small line 1", style.line1, "(empty)") { if (!rendering) { style = style.copy(line1 = it); schedulePreview() } })
+        textG.add(ui.inputRow("Small line 2", style.line2, "(empty)") { if (!rendering) { style = style.copy(line2 = it); schedulePreview() } })
+        textG.add(ui.inputRow("Big line", style.line3, "(empty)") { if (!rendering) { style = style.copy(line3 = it); schedulePreview() } })
+        textG.add(ui.inputRow("Header above the songs", style.header, "(empty)") { if (!rendering) { style = style.copy(header = it); schedulePreview() } })
+        col.addView(textG.card)
+        col.addView(ui.note("Leave a line empty to hide it."))
 
         // ---- songs
-        col.addView(section("SONGS"))
-        val si = tv("", 13, grey).apply { setPadding(0, dp(2), 0, dp(2)) }
+        col.addView(ui.sectionLabel("SONGS"))
+        val si = ui.text("", 14f, UiColors.T1, 1).apply { setPadding(dp(4), 0, 0, dp(10)) }
         songsInfo = si
         col.addView(si)
-        val an = tv("", 12, grey).apply { setPadding(0, 0, 0, dp(4)) }
-        audioNote = an
-        col.addView(an)
-        val sb = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val sb = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ui.fill(UiColors.SURFACE, 18, UiColors.LINE)
+            clipToOutline = true
+            layoutParams = ui.lp(MATCH, WRAP, 0, 10)
+        }
         songsBox = sb
         col.addView(sb)
-        col.addView(btn("Add songs", false) { pickSongs() })
-        col.addView(tv(
-            "Songs play in the order shown. Use the arrows to move a song up or down, tap a name to change how it is written in the list. " +
-                "Any song type works: MP3, m4a, FLAC, WAV, OGG, mono or stereo, any sample rate.",
-            12, grey
-        ).apply { setPadding(0, dp(8), 0, 0) })
+        val addG = ui.group()
+        addG.add(ui.row(Ic.PLUS, UiColors.ACC2, "Add songs", null) { if (!rendering) pickSongs() }.root)
+        col.addView(addG.card)
+        val an = ui.note("")
+        audioNote = an
+        col.addView(an)
+        col.addView(ui.note(
+            "Songs play in the order shown. Tap a name to change how it is written in the list. " +
+                "Any song type works: MP3, m4a, FLAC, WAV, OGG, mono or stereo, any sample rate."
+        ))
         rebuildSongs()
 
         // ---- colours
         val shown = fields.filter { it.id in preset.roles }
         if (shown.isNotEmpty()) {
-            col.addView(section("COLORS"))
-            for (f in shown) col.addView(colorRow(f))
+            col.addView(ui.sectionLabel("COLORS"))
+            val g = ui.group()
+            for (f in shown) g.add(colorRow(f))
+            col.addView(g.card)
         }
 
         // ---- fonts
-        col.addView(section("FONT"))
-        col.addView(fontRow(true))
-        col.addView(fontRow(false))
+        col.addView(ui.sectionLabel("FONT"))
+        val fg = ui.group()
+        fg.add(fontRow(true))
+        fg.add(fontRow(false))
+        col.addView(fg.card)
 
         // ---- size
-        col.addView(section("VIDEO SIZE"))
-        col.addView(sizeRow())
+        col.addView(ui.sectionLabel("VIDEO SIZE"))
+        val sg = ui.group()
+        sg.add(sizeRow())
+        col.addView(sg.card)
 
-        col.addView(tv("Reset to default", 13, grey).apply {
-            paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
-            setPadding(0, dp(16), 0, dp(6))
-            setOnClickListener {
-                if (!rendering) {
-                    style = COMP_PRESETS[presetIdx].defaults
-                    showMain()
-                }
+        col.addView(ui.linkButton("Reset to defaults") {
+            if (!rendering) {
+                style = COMP_PRESETS[presetIdx].defaults
+                showMain()
             }
         })
 
-        val bc = btn("Create video", true) { create() }.apply { layoutParams = lp(MATCH, WRAP, 18) }
-        btnCreate = bc
-        col.addView(bc)
+        // ---- fixed bottom bar
+        val dk = ui.renderDock("Create video", { create() }, { openVideo() })
+        dock = dk
+        bar = dk.bar
+        status = dk.status
+        btnCreate = dk.create
+        btnOpen = dk.open
+        root.addView(dk.root)
 
-        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progressTintList = ColorStateList.valueOf(Color.WHITE)
-            progressBackgroundTintList = ColorStateList.valueOf(0xFF222222.toInt())
-            visibility = if (rendering) View.VISIBLE else View.GONE
-            layoutParams = lp(MATCH, WRAP, 14)
-        }
-        bar = pb
-        col.addView(pb)
-
-        val st = tv("", 14, Color.WHITE).apply { setPadding(0, dp(8), 0, 0) }
-        status = st
-        col.addView(st)
-
-        val bo = btn("Open video", false) { openVideo() }.apply { visibility = View.GONE }
-        btnOpen = bo
-        col.addView(bo)
-
-        setContentView(scroll)
+        setContentView(root)
+        ui.fadeIn(root)
         refreshPreview()
     }
 
     // ------------------------------------------------------------------ rows
 
-    private fun rowBase() = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        background = rounded(card, 12)
-        setPadding(dp(14), dp(14), dp(14), dp(14))
-        layoutParams = lp(MATCH, WRAP, 8)
-    }
-
-    private fun labelCell(t: String) = tv(t, 15, Color.WHITE).apply {
-        layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
-    }
-
-    private fun textField(label: String, initial: String, onText: (String) -> Unit): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = lp(MATCH, WRAP, 8)
-        }
-        box.addView(tv(label, 12, grey))
-        val et = EditText(this).apply {
-            setText(initial)
-            setTextColor(Color.WHITE)
-            setHintTextColor(0xFF666666.toInt())
-            hint = "(empty)"
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            background = rounded(0xFF1A1A1A.toInt(), 10)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = lp(MATCH, WRAP, 4)
-        }
-        et.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                if (!rendering) onText(s?.toString() ?: "")
-            }
-        })
-        box.addView(et)
-        return box
-    }
-
     private fun colorRow(f: CField): View {
-        val row = rowBase()
         fun shownColor(): Int = if (f.id == "bg") effectiveBg() else f.read(style)
-        val sw = View(this).apply {
-            background = swatchDrawable(shownColor())
-            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+        val rv = ui.colorRow(f.label, shownColor()) { if (!rendering) pickColor(f) }
+        val upd = {
+            ui.setRowColor(rv, shownColor())
+            if (f.id == "bg" && style.bgFromPhoto) rv.value?.text = "Photo colour"
         }
-        row.addView(labelCell(f.label))
-        if (f.id == "bg") {
-            val tag = tv(if (style.bgFromPhoto) "photo colour" else "", 12, grey).apply { setPadding(0, 0, dp(10), 0) }
-            row.addView(tag)
-            swatchUpdaters.add {
-                tag.text = if (style.bgFromPhoto) "photo colour" else ""
-                sw.background = swatchDrawable(shownColor())
-            }
-        } else {
-            swatchUpdaters.add { sw.background = swatchDrawable(shownColor()) }
-        }
-        row.addView(sw)
-        row.setOnClickListener { if (!rendering) pickColor(f) }
-        return row
+        upd()
+        swatchUpdaters.add(upd)
+        return rv.root
     }
 
     private fun updateSwatches() {
@@ -479,45 +437,37 @@ class CompilationActivity : Activity() {
     }
 
     private fun fontRow(title: Boolean): View {
-        val row = rowBase()
-        val v = tv(fontLabel(title), 14, grey)
-        if (title) titleFontValue = v else listFontValue = v
-        row.addView(labelCell(if (title) "Title font" else "List font"))
-        row.addView(v)
-        row.setOnClickListener { if (!rendering) pickFont(title) }
-        return row
+        val rv = ui.row(Ic.FONT, 0xFFF5B342.toInt(), if (title) "Title font" else "List font", fontLabel(title)) {
+            if (!rendering) pickFont(title)
+        }
+        if (title) titleFontValue = rv.value else listFontValue = rv.value
+        return rv.root
     }
 
     private fun sizeText() = if (full4k) "4K  3840 x 2160" else "Full HD  1920 x 1080"
 
     private fun sizeRow(): View {
-        val row = rowBase()
-        val v = tv(sizeText(), 14, grey)
-        row.addView(labelCell("Size"))
-        row.addView(v)
-        row.setOnClickListener {
+        val rv = ui.row(Ic.FRAME, 0xFF2DD4BF.toInt(), "Size", sizeText()) {}
+        rv.root.setOnClickListener {
             if (rendering) return@setOnClickListener
-            val d = darkDialog()
-            val box = dialogBox()
-            box.addView(tv("Video size", 17, Color.WHITE, true))
-            box.addView(optionRow("4K  3840 x 2160 (sharpest)", full4k) {
+            val sh = ui.sheet("Video size")
+            sh.body.addView(ui.option("4K  3840 x 2160", "Sharpest", full4k) {
                 full4k = true
-                v.text = sizeText()
-                d.dismiss()
+                rv.value?.text = sizeText()
+                sh.dismiss()
             })
-            box.addView(optionRow("Full HD  1920 x 1080 (smaller file)", !full4k) {
+            sh.body.addView(ui.option("Full HD  1920 x 1080", "Much smaller file", !full4k) {
                 full4k = false
-                v.text = sizeText()
-                d.dismiss()
+                rv.value?.text = sizeText()
+                sh.dismiss()
             })
-            box.addView(tv(
+            sh.body.addView(ui.sheetNote(
                 "A compilation can be an hour long, so the file can get big. Full HD makes a much smaller file. " +
-                    "If the phone's video chip cannot do 4K it steps down by itself.",
-                12, grey
-            ).apply { setPadding(dp(8), dp(4), dp(8), dp(8)) })
-            showDialog(d, box)
+                    "If the phone's video chip cannot do 4K it steps down by itself."
+            ))
+            sh.show()
         }
-        return row
+        return rv.root
     }
 
     // ------------------------------------------------------------------ songs list
@@ -525,55 +475,73 @@ class CompilationActivity : Activity() {
     private fun rebuildSongs() {
         val box = songsBox ?: return
         box.removeAllViews()
+        box.visibility = if (items.isEmpty()) View.GONE else View.VISIBLE
         var total = 0L
         for (s0 in items) total += s0.audio.durationUs / 1000L
-        songsInfo?.text = if (items.isEmpty()) "No songs yet (up to $COMP_MAX_SONGS)."
-        else "${items.size} of $COMP_MAX_SONGS songs, ${fmtDur(total)} in total"
+        songsInfo?.text = if (items.isEmpty()) "No songs yet. Add up to $COMP_MAX_SONGS."
+        else "${items.size} of $COMP_MAX_SONGS songs  \u00B7  ${fmtDur(total)} in total"
         val an = audioNote
         if (an != null) {
             if (items.isEmpty()) {
                 an.text = ""
+                an.visibility = View.GONE
             } else if (CompilationRenderer.canCopy(items.map { it.audio })) {
-                an.text = "Audio: kept exactly as it is in your files."
-                an.setTextColor(0xFF6FBF73.toInt())
+                an.visibility = View.VISIBLE
+                an.text = "Audio is kept exactly as it is in your files."
+                an.setTextColor(UiColors.OK)
             } else {
-                an.text = "Audio: these songs differ in type or settings, so they are converted once into one high-quality " +
+                an.visibility = View.VISIBLE
+                an.text = "These songs differ in type or settings, so they are converted once into one high-quality " +
                     "AAC track (256 kbps, stereo). This takes a little longer."
-                an.setTextColor(0xFFE0A040.toInt())
+                an.setTextColor(UiColors.WARN)
             }
         }
 
         for ((i, item) in items.withIndex()) {
+            if (i > 0) box.addView(View(this).apply {
+                setBackgroundColor(UiColors.LINE)
+                layoutParams = LinearLayout.LayoutParams(MATCH, 1).apply { leftMargin = dp(52) }
+            })
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                background = rounded(card, 12)
-                setPadding(dp(12), dp(2), dp(2), dp(2))
-                layoutParams = lp(MATCH, WRAP, 6)
+                setPadding(dp(12), dp(2), dp(4), dp(2))
             }
-            row.addView(tv("${i + 1}", 14, grey).apply { minWidth = dp(24) })
-            row.addView(tv(item.title, 15, Color.WHITE).apply {
+            row.addView(ui.text("${i + 1}", 13f, UiColors.T2, 1).apply {
+                gravity = Gravity.CENTER
+                background = ui.fill(UiColors.SURFACE2, 14)
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            })
+            val mid = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ui.ripple(null)
+                setPadding(dp(12), dp(10), dp(8), dp(10))
                 layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f)
+                setOnClickListener { if (!rendering) rename(i) }
+            }
+            mid.addView(ui.text(item.title, 15.5f, UiColors.T1, 1).apply {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(4), dp(14), dp(8), dp(14))
-                setOnClickListener { if (!rendering) rename(i) }
             })
-            row.addView(tv(fmtDur(item.audio.durationUs / 1000L), 12, grey).apply { setPadding(0, 0, dp(4), 0) })
-            row.addView(smallButton("▲", i > 0) { move(i, -1) })
-            row.addView(smallButton("▼", i < items.size - 1) { move(i, 1) })
-            row.addView(smallButton("✕", true) { remove(i) })
+            mid.addView(ui.text(fmtDur(item.audio.durationUs / 1000L), 12.5f, UiColors.T3).apply {
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(mid)
+            row.addView(smallIcon(Ic.UP, i > 0) { move(i, -1) })
+            row.addView(smallIcon(Ic.DOWN, i < items.size - 1) { move(i, 1) })
+            row.addView(smallIcon(Ic.CLOSE, true) { remove(i) })
             box.addView(row)
         }
     }
 
-    private fun smallButton(label: String, enabled: Boolean, onClick: () -> Unit) =
-        tv(label, 17, if (enabled) Color.WHITE else 0xFF3A3A3A.toInt()).apply {
-            gravity = Gravity.CENTER
-            minWidth = dp(44)
-            minHeight = dp(48)
-            setOnClickListener { if (enabled && !rendering) onClick() }
-        }
+    private fun smallIcon(kind: Int, enabled: Boolean, onClick: () -> Unit): ImageView = ImageView(this).apply {
+        setImageDrawable(IconDrawable(kind, if (enabled) UiColors.T1 else 0xFF3A3A42.toInt()))
+        scaleType = ImageView.ScaleType.CENTER
+        setPadding(dp(9), dp(13), dp(9), dp(13))
+        layoutParams = LinearLayout.LayoutParams(dp(38), dp(48))
+        if (enabled) background = ui.ripple(null, 19)
+        setOnClickListener { if (enabled && !rendering) onClick() }
+    }
 
     private fun move(i: Int, d: Int) {
         val j = i + d
@@ -594,263 +562,106 @@ class CompilationActivity : Activity() {
 
     private fun rename(i: Int) {
         if (i < 0 || i >= items.size) return
-        val d = darkDialog()
-        val box = dialogBox()
-        box.addView(tv("Name in the list", 17, Color.WHITE, true))
-        val et = EditText(this).apply {
-            setText(items[i].title)
-            setSelectAllOnFocus(true)
-            setTextColor(Color.WHITE)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            background = rounded(0xFF1A1A1A.toInt(), 10)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            layoutParams = lp(MATCH, WRAP, 12)
+        val sh = ui.sheet("Name in the list")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ui.fill(UiColors.SURFACE, 16, UiColors.LINE)
+            layoutParams = ui.lp(MATCH, WRAP, 4)
         }
-        box.addView(et)
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        actions.addView(tv("Cancel", 15, grey).apply {
-            setPadding(dp(12), dp(14), dp(12), dp(6))
-            setOnClickListener { d.dismiss() }
-        })
-        actions.addView(tv("OK", 15, Color.WHITE, true).apply {
-            setPadding(dp(16), dp(14), dp(4), dp(6))
-            setOnClickListener {
-                if (i < items.size) {
-                    val t = et.text.toString().trim()
-                    if (t.isNotEmpty()) items[i].title = t
-                }
-                d.dismiss()
-                rebuildSongs()
-                refreshPreview()
+        var typed = items[i].title
+        val input = ui.inputRow("Song name", items[i].title, "Name") { typed = it }
+        box.addView(input)
+        sh.body.addView(box)
+        sh.body.addView(ui.primaryButton("Save") {
+            if (i < items.size) {
+                val t = typed.trim()
+                if (t.isNotEmpty()) items[i].title = t
             }
-        })
-        box.addView(actions)
-        showDialog(d, box)
+            sh.dismiss()
+            rebuildSongs()
+            refreshPreview()
+        }.apply { layoutParams = ui.lp(MATCH, dp(54), 16) })
+        sh.dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        sh.show()
     }
 
-    // ------------------------------------------------------------------ dialogs
+    // ------------------------------------------------------------------ pickers (bottom sheets)
 
-    private fun darkDialog(): Dialog = Dialog(this).apply {
-        requestWindowFeature(Window.FEATURE_NO_TITLE)
-        window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-    }
-
-    private fun dialogBox() = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(18), dp(18), dp(18), dp(12))
-        background = GradientDrawable().apply {
-            setColor(0xFF0E0E0E.toInt())
-            cornerRadius = dp(18).toFloat()
-            setStroke(dp(1), 0xFF262626.toInt())
-        }
-    }
-
-    private fun showDialog(d: Dialog, box: View) {
-        d.setContentView(box)
-        d.show()
-        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.9f).toInt(), WRAP)
-    }
-
-    private fun optionRow(label: String, selected: Boolean, onClick: () -> Unit) =
-        tv(if (selected) "✓  $label" else label, 16, if (selected) Color.WHITE else 0xFFAAAAAA.toInt(), selected).apply {
-            setPadding(dp(8), dp(14), dp(8), dp(14))
-            setOnClickListener { onClick() }
-        }
-
-    /** The colour screen: a gradient pad (saturation / brightness), a rainbow bar for the hue, a hex box and a few quick colours. */
+    /** The colour sheet: the free chooser (gradient pad, hue bar, hex box, quick colours) from ColorPicker.kt. */
     private fun pickColor(f: CField) {
         val current = if (f.id == "bg") effectiveBg() else f.read(style)
-        val d = darkDialog()
-        val box = dialogBox()
-        box.addView(tv(f.label, 17, Color.WHITE, true))
+        val sh = ui.sheet(f.label)
 
         if (f.id == "bg") {
             val hasPhoto = photo != null
-            val label = if (hasPhoto) "Use the colour of my photo" else "Use the colour of my photo (choose a photo first)"
-            box.addView(optionRow(label, style.bgFromPhoto && hasPhoto) {
+            sh.body.addView(ui.option(
+                "Use the colour of my photo",
+                if (hasPhoto) null else "Choose a photo first",
+                style.bgFromPhoto && hasPhoto
+            ) {
                 if (hasPhoto) {
                     style = style.copy(bgFromPhoto = true)
                     updateSwatches()
                     refreshPreview()
-                    d.dismiss()
+                    sh.dismiss()
                 }
             })
         }
 
-        val hsv = FloatArray(3)
-        Color.colorToHSV(current, hsv)
-        val sv = SatValView(this).apply {
-            hue = hsv[0]
-            sat = hsv[1]
-            bri = hsv[2]
-            layoutParams = lp(MATCH, dp(190), 10)
-        }
-        val hueBar = HueBarView(this).apply {
-            hue = hsv[0]
-            layoutParams = lp(MATCH, dp(32), 12)
-        }
-        box.addView(sv)
-        box.addView(hueBar)
+        val chooser = ColorChooserView(this, current)
+        sh.body.addView(chooser)
+        sh.body.addView(ui.primaryButton("Apply") {
+            var ns = f.write(style, chooser.color)
+            if (f.id == "bg") ns = ns.copy(bgFromPhoto = false)
+            style = ns
+            updateSwatches()
+            refreshPreview()
+            sh.dismiss()
+        }.apply { layoutParams = ui.lp(MATCH, dp(54), 18) })
+        sh.show()
+    }
 
-        val swatch = View(this).apply {
-            background = swatchDrawable(current)
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-        }
-        val hex = EditText(this).apply {
-            setText(String.format(Locale.ROOT, "#%06X", current and 0xFFFFFF))
-            setTextColor(Color.WHITE)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            background = rounded(0xFF1A1A1A.toInt(), 10)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            layoutParams = LinearLayout.LayoutParams(0, WRAP, 1f).apply { leftMargin = dp(12) }
-        }
-        val line = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = lp(MATCH, WRAP, 12)
-        }
-        line.addView(swatch)
-        line.addView(hex)
-        box.addView(line)
-        val err = tv("", 12, 0xFFE05555.toInt())
-        box.addView(err)
-
-        var busy = false
-        fun picked(): Int = Color.HSVToColor(floatArrayOf(sv.hue, sv.sat, sv.bri))
-        fun showPicked() {
-            val c = picked()
-            swatch.background = swatchDrawable(c)
-            busy = true
-            hex.setText(String.format(Locale.ROOT, "#%06X", c and 0xFFFFFF))
-            busy = false
-            err.text = ""
-        }
-        sv.onChange = { showPicked() }
-        hueBar.onChange = {
-            sv.hue = hueBar.hue
-            sv.invalidate()
-            showPicked()
-        }
-        hex.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                if (busy) return
-                val raw = (s?.toString() ?: "").trim()
-                if (raw.length != 7 || !raw.startsWith("#")) return
-                try {
-                    val parsed = Color.parseColor(raw) or 0xFF000000.toInt()
-                    val h3 = FloatArray(3)
-                    Color.colorToHSV(parsed, h3)
-                    sv.hue = h3[0]; sv.sat = h3[1]; sv.bri = h3[2]
-                    hueBar.hue = h3[0]
-                    sv.invalidate()
-                    hueBar.invalidate()
-                    swatch.background = swatchDrawable(parsed)
-                    err.text = ""
-                } catch (_: Exception) {
-                }
-            }
-        })
-
-        // a few quick colours
-        val quick = listOf(0xFF000000, 0xFF1A1A1A, 0xFF4D4D4D, 0xFFB3B3B3, 0xFFFFFFFF, 0xFF0D1B2A, 0xFF2A0D14).map { it.toInt() }
-        val quickRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = lp(MATCH, WRAP, 10)
-        }
-        for (q in quick) {
-            quickRow.addView(View(this).apply {
-                background = swatchDrawable(q)
-                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
-                setOnClickListener {
-                    val h3 = FloatArray(3)
-                    Color.colorToHSV(q, h3)
-                    sv.hue = h3[0]; sv.sat = h3[1]; sv.bri = h3[2]
-                    hueBar.hue = h3[0]
-                    sv.invalidate()
-                    hueBar.invalidate()
-                    showPicked()
-                }
-            })
-        }
-        box.addView(quickRow)
-
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END
-        }
-        actions.addView(tv("Cancel", 15, grey).apply {
-            setPadding(dp(12), dp(14), dp(12), dp(6))
-            setOnClickListener { d.dismiss() }
-        })
-        actions.addView(tv("Apply", 15, Color.WHITE, true).apply {
-            setPadding(dp(16), dp(14), dp(4), dp(6))
-            setOnClickListener {
-                val raw = hex.text.toString().trim()
-                try {
-                    val parsed = Color.parseColor(if (raw.startsWith("#")) raw else "#$raw") or 0xFF000000.toInt()
-                    var ns = f.write(style, parsed)
-                    if (f.id == "bg") ns = ns.copy(bgFromPhoto = false)
-                    style = ns
-                    updateSwatches()
-                    refreshPreview()
-                    d.dismiss()
-                } catch (_: Exception) {
-                    err.text = "Use 6 hex digits, like #F0A546"
-                }
-            }
-        })
-        box.addView(actions)
-        showDialog(d, ScrollView(this).apply { addView(box) })
+    private fun faceOf(k: String): Typeface = when (k) {
+        "cond" -> Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+        "serif" -> Typeface.create("serif", Typeface.NORMAL)
+        "mono" -> Typeface.MONOSPACE
+        "script" -> Typeface.create("cursive", Typeface.NORMAL)
+        else -> Typeface.create("sans-serif", Typeface.NORMAL)
     }
 
     private fun pickFont(title: Boolean) {
-        val d = darkDialog()
-        val box = dialogBox()
-        box.addView(tv(if (title) "Title font" else "List font", 17, Color.WHITE, true))
+        val sh = ui.sheet(if (title) "Title font" else "List font")
         val opts = if (title) listOf("serif" to "Serif (default)", "sans" to "Sans", "cond" to "Condensed", "mono" to "Mono", "script" to "Script")
         else listOf("roboto" to "Roboto (default)", "cond" to "Condensed", "serif" to "Serif", "mono" to "Mono")
         val cur = if (title) style.titleFont else style.listFont
         for ((k, n) in opts) {
-            box.addView(optionRow(n, cur == k) {
+            sh.body.addView(ui.option(n, null, cur == k, faceOf(k)) {
                 style = if (title) style.copy(titleFont = k) else style.copy(listFont = k)
                 titleFontValue?.text = fontLabel(true)
                 listFontValue?.text = fontLabel(false)
                 refreshPreview()
-                d.dismiss()
+                sh.dismiss()
             })
         }
-        box.addView(optionRow("Use my own font file (.ttf / .otf)", cur == "custom") {
-            d.dismiss()
+        sh.body.addView(ui.option("Use my own font file", ".ttf or .otf", cur == "custom") {
+            sh.dismiss()
             fontForTitle = title
             startActivityForResult(
                 Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), RC_FONT
             )
         })
-        showDialog(d, box)
+        sh.show()
     }
 
     private fun showProblems(lines: List<String>) {
-        val d = darkDialog()
-        val box = dialogBox()
-        box.addView(tv("Some files were not added", 17, Color.WHITE, true))
-        val msg = lines.joinToString("\n\n") { "•  $it" }
-        box.addView(ScrollView(this).apply {
-            layoutParams = lp(MATCH, WRAP, 10)
-            addView(tv(msg, 14, 0xFFCCCCCC.toInt()))
+        val sh = ui.sheet("Some files were not added")
+        val msg = lines.joinToString("\n\n") { "\u2022  $it" }
+        sh.body.addView(ui.text(msg, 14f, UiColors.T2).apply {
+            setLineSpacing(0f, 1.15f)
+            setPadding(dp(2), dp(4), dp(2), dp(4))
         })
-        box.addView(tv("OK", 15, Color.WHITE, true).apply {
-            gravity = Gravity.END
-            setPadding(dp(16), dp(16), dp(8), dp(6))
-            setOnClickListener { d.dismiss() }
-        })
-        showDialog(d, box)
+        sh.body.addView(ui.secondaryButton("OK") { sh.dismiss() }.apply { layoutParams = ui.lp(MATCH, dp(52), 16) })
+        sh.show()
     }
 
     // ------------------------------------------------------------------ picking files
@@ -1073,10 +884,7 @@ class CompilationActivity : Activity() {
             return
         }
         rendering = true
-        btnCreate?.isEnabled = false
-        btnOpen?.visibility = View.GONE
-        bar?.apply { progress = 0; visibility = View.VISIBLE }
-        status?.text = "Starting…"
+        dock?.rendering()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // Keep rendering when the person leaves the app: foreground service + progress notification (RenderService.kt)
         val appCtx = applicationContext
@@ -1102,22 +910,20 @@ class CompilationActivity : Activity() {
                     }
                 }
                 RenderService.progress(appCtx, "Saving to your Gallery", 100)
-                runOnUiThread { status?.text = "Saving to your Gallery…" }
+                runOnUiThread { status?.text = "Saving to your Gallery" }
                 val uri = saveToGallery(out)
                 RenderService.end(appCtx, true, "Saved in your Gallery (Camera folder)", uri)
                 runOnUiThread {
                     savedUri = uri
-                    status?.text = "Done: $made\nSaved in your Gallery (Camera folder)"
-                    btnOpen?.visibility = View.VISIBLE
+                    dock?.finished(true, "Video saved", "In your Gallery (Camera folder)\n$made")
                 }
             } catch (e: Throwable) {
                 RenderService.end(appCtx, false, e.message ?: e.javaClass.simpleName, null)
-                runOnUiThread { status?.text = "Failed: ${e.message ?: e.javaClass.simpleName}" }
+                runOnUiThread { dock?.finished(false, "Could not make the video", e.message ?: e.javaClass.simpleName) }
             } finally {
                 if (RenderService.busy) RenderService.end(appCtx, false, "The render stopped unexpectedly", null)
                 runOnUiThread {
                     rendering = false
-                    btnCreate?.isEnabled = true
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
             }
