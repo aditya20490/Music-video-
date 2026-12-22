@@ -168,7 +168,7 @@ class ColorChooserView(ctx: Context, initial: Int) : LinearLayout(ctx) {
                 InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             filters = arrayOf(InputFilter.LengthFilter(7))
             textSize = 16f
-            background = GradientDrawable().apply { setColor(0xFF1A1A1A.toInt()); cornerRadius = dp(10).toFloat() }
+            background = GradientDrawable().apply { setColor(0xFF18181C.toInt()); cornerRadius = dp(12).toFloat() }
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(12) }
         }
