@@ -40,9 +40,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -54,8 +56,8 @@ import java.util.Locale
 
 // ------------------------------------------------------------------------------------------------
 // Compilation maker screen. A separate screen from the song maker (MainActivity): it shares no state with it.
-// One photo + up to 15 songs in a chosen order -> one video. See CompPresets.kt / JukeboxScene.kt /
-// CompilationRenderer.kt.
+// One photo + up to 15 songs in a chosen order -> one video. The user picks one of the designs in
+// CompPresets.kt. See also JukeboxScene.kt, the other *Scene.kt designs and CompilationRenderer.kt.
 // ------------------------------------------------------------------------------------------------
 
 /** The square of the colour picker: saturation to the right, brightness upwards, for the chosen hue. */
@@ -169,6 +171,7 @@ class CompilationActivity : Activity() {
     private val RC_PHOTO = 12
     private val RC_FONT = 13
     private val PHOTO_KEEP = 2160   // keep the photo at full quality up to 2160 px on its short side
+    private val THUMB_W = 480       // width of the small pictures in the design picker
 
     private val items = ArrayList<Item>()
     private var photo: Bitmap? = null
@@ -197,6 +200,19 @@ class CompilationActivity : Activity() {
     private val swatchUpdaters = ArrayList<() -> Unit>()
     private val handler = Handler(Looper.getMainLooper())
     private val previewRun = Runnable { refreshPreview() }
+
+    // designs: `style` above is the one on screen; the others wait here
+    private val styles = HashMap<String, CompStyle>()     // design id -> its colours, fonts and header
+    private val typed = HashMap<String, String>()         // the three title lines the user typed; every design shows them
+    private var photoBox: LinearLayout? = null            // these three are refilled when the design changes
+    private var textsBox: LinearLayout? = null
+    private var lookBox: LinearLayout? = null
+    private val designFrames = ArrayList<FrameLayout>()
+    private val designImages = ArrayList<ImageView>()
+    private val designNames = ArrayList<TextView>()
+    private val thumbKeys = HashMap<String, String>()     // what each small picture was drawn with
+    @Volatile private var thumbGen = 0
+    private val thumbRun = Runnable { refreshThumbs() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -268,7 +284,18 @@ class CompilationActivity : Activity() {
         else String.format(Locale.ROOT, "%d:%02d", mm, ss)
     }
 
-    private fun effectiveBg(): Int = if (style.bgFromPhoto && photo != null) compPhotoColor(photo) else style.bg
+    private fun effectiveBg(): Int =
+        if (COMP_PRESETS[presetIdx].photoBg && style.bgFromPhoto && photo != null) compPhotoColor(photo) else style.bg
+
+    private fun hideKeyboard() {
+        val k = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        k.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+    }
+
+    private fun box() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutParams = lp(MATCH, WRAP)
+    }
 
     // ------------------------------------------------------------------ the screen
 
@@ -282,7 +309,6 @@ class CompilationActivity : Activity() {
     }
 
     private fun showMain() {
-        swatchUpdaters.clear()
         val preset = COMP_PRESETS[presetIdx]
 
         val root = LinearLayout(this).apply {
@@ -316,25 +342,19 @@ class CompilationActivity : Activity() {
         preview = pv
         col.addView(pvFrame)
 
+        // ---- design
+        col.addView(ui.sectionLabel("DESIGN"))
+        col.addView(designPicker())
+
         // ---- photo
         col.addView(ui.sectionLabel("PHOTO"))
-        val photoG = ui.group()
-        val pr = ui.row(Ic.IMAGE, 0xFFFF7AB6.toInt(), "Photo (left side)", if (photoName.isEmpty()) "Choose" else photoName) {
-            if (!rendering) pickPhoto()
-        }
-        photoValue = pr.value
-        photoG.add(pr.root)
-        col.addView(photoG.card)
+        photoBox = box().also { col.addView(it) }
+        fillPhoto()
 
         // ---- title texts
         col.addView(ui.sectionLabel("TITLE TEXT"))
-        val textG = ui.group()
-        textG.add(ui.inputRow("Small line 1", style.line1, "(empty)") { if (!rendering) { style = style.copy(line1 = it); schedulePreview() } })
-        textG.add(ui.inputRow("Small line 2", style.line2, "(empty)") { if (!rendering) { style = style.copy(line2 = it); schedulePreview() } })
-        textG.add(ui.inputRow("Big line", style.line3, "(empty)") { if (!rendering) { style = style.copy(line3 = it); schedulePreview() } })
-        textG.add(ui.inputRow("Header above the songs", style.header, "(empty)") { if (!rendering) { style = style.copy(header = it); schedulePreview() } })
-        col.addView(textG.card)
-        col.addView(ui.note("Leave a line empty to hide it."))
+        textsBox = box().also { col.addView(it) }
+        fillTexts()
 
         // ---- songs
         col.addView(ui.sectionLabel("SONGS"))
@@ -361,21 +381,9 @@ class CompilationActivity : Activity() {
         ))
         rebuildSongs()
 
-        // ---- colours
-        val shown = fields.filter { it.id in preset.roles }
-        if (shown.isNotEmpty()) {
-            col.addView(ui.sectionLabel("COLORS"))
-            val g = ui.group()
-            for (f in shown) g.add(colorRow(f))
-            col.addView(g.card)
-        }
-
-        // ---- fonts
-        col.addView(ui.sectionLabel("FONT"))
-        val fg = ui.group()
-        fg.add(fontRow(true))
-        fg.add(fontRow(false))
-        col.addView(fg.card)
+        // ---- colours and fonts (which rows there are depends on the design)
+        lookBox = box().also { col.addView(it) }
+        fillLook()
 
         // ---- size
         col.addView(ui.sectionLabel("VIDEO SIZE"))
@@ -383,12 +391,7 @@ class CompilationActivity : Activity() {
         sg.add(sizeRow())
         col.addView(sg.card)
 
-        col.addView(ui.linkButton("Reset to defaults") {
-            if (!rendering) {
-                style = COMP_PRESETS[presetIdx].defaults
-                showMain()
-            }
-        })
+        col.addView(ui.linkButton("Reset to defaults") { if (!rendering) resetDesign() })
 
         // ---- fixed bottom bar
         val dk = ui.renderDock("Create video", { create() }, { openVideo() })
@@ -404,14 +407,162 @@ class CompilationActivity : Activity() {
         refreshPreview()
     }
 
+    // ------------------------------------------------------------------ designs
+
+    /** A sideways row of the designs. Each card is a small picture of that design with your own photo and songs. */
+    private fun designPicker(): View {
+        designFrames.clear()
+        designImages.clear()
+        designNames.clear()
+        thumbKeys.clear()
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((i, p) in COMP_PRESETS.withIndex()) {
+            val cardBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ui.ripple(null, 12)
+                layoutParams = LinearLayout.LayoutParams(dp(156), WRAP).apply { rightMargin = dp(8) }
+                setOnClickListener { chooseDesign(i) }
+            }
+            val frame = FrameLayout(this).apply {
+                setPadding(dp(3), dp(3), dp(3), dp(3))
+                layoutParams = LinearLayout.LayoutParams(MATCH, dp(90))
+            }
+            val img = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = ui.fill(UiColors.SURFACE2, 9)
+                clipToOutline = true
+            }
+            frame.addView(img, FrameLayout.LayoutParams(MATCH, MATCH))
+            cardBox.addView(frame)
+            val nm = ui.text(p.name, 13f, UiColors.T2, 1).apply {
+                setPadding(dp(5), dp(7), dp(5), dp(5))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            cardBox.addView(nm)
+            designFrames.add(frame)
+            designImages.add(img)
+            designNames.add(nm)
+            row.addView(cardBox)
+        }
+        markDesign()
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = lp(MATCH, WRAP)
+            addView(row)
+        }
+    }
+
+    /** Outlines the chosen card. */
+    private fun markDesign() {
+        for (i in designFrames.indices) {
+            val on = i == presetIdx
+            designFrames[i].background = if (on) ui.fill(Color.TRANSPARENT, 12, UiColors.ACC1, 2) else null
+            designNames[i].setTextColor(if (on) UiColors.T1 else UiColors.T2)
+        }
+    }
+
+    /** The style design [p] is shown with: its own colours, fonts and header, plus the title lines the user typed. */
+    private fun styleFor(p: CompPresetDef): CompStyle = (styles[p.id] ?: p.defaults).copy(
+        line1 = typed["line1"] ?: p.defaults.line1,
+        line2 = typed["line2"] ?: p.defaults.line2,
+        line3 = typed["line3"] ?: p.defaults.line3
+    )
+
+    private fun chooseDesign(i: Int) {
+        if (rendering || i == presetIdx) return
+        styles[COMP_PRESETS[presetIdx].id] = style
+        presetIdx = i
+        style = styleFor(COMP_PRESETS[i])
+        hideKeyboard()
+        markDesign()
+        fillPhoto()
+        fillTexts()
+        fillLook()
+        refreshPreview()
+    }
+
+    /** Puts this design back to how it was made, and the title lines back to their sample text. */
+    private fun resetDesign() {
+        val p = COMP_PRESETS[presetIdx]
+        typed.clear()
+        styles.remove(p.id)
+        style = p.defaults
+        hideKeyboard()
+        fillTexts()
+        fillLook()
+        refreshPreview()
+    }
+
+    private fun fillPhoto() {
+        val host = photoBox ?: return
+        host.removeAllViews()
+        val label = if (COMP_PRESETS[presetIdx].id == "jukebox") "Photo (left side)" else "Photo"
+        val pr = ui.row(Ic.IMAGE, 0xFFFF7AB6.toInt(), label, if (photoName.isEmpty()) "Choose" else photoName) {
+            if (!rendering) pickPhoto()
+        }
+        photoValue = pr.value
+        host.addView(ui.group().add(pr.root).card)
+    }
+
+    private fun typeText(key: String, v: String) {
+        if (rendering) return
+        if (key != "header") typed[key] = v
+        style = when (key) {
+            "line1" -> style.copy(line1 = v)
+            "line2" -> style.copy(line2 = v)
+            "line3" -> style.copy(line3 = v)
+            else -> style.copy(header = v)
+        }
+        schedulePreview()
+    }
+
+    private fun fillTexts() {
+        val host = textsBox ?: return
+        host.removeAllViews()
+        val headerName = COMP_PRESETS[presetIdx].labels["header"] ?: "Header above the songs"
+        val g = ui.group()
+        g.add(ui.inputRow("Small line 1", style.line1, "(empty)") { typeText("line1", it) })
+        g.add(ui.inputRow("Small line 2", style.line2, "(empty)") { typeText("line2", it) })
+        g.add(ui.inputRow("Big line", style.line3, "(empty)") { typeText("line3", it) })
+        g.add(ui.inputRow(headerName, style.header, "(empty)") { typeText("header", it) })
+        host.addView(g.card)
+        host.addView(ui.note("Leave a line empty to hide it."))
+    }
+
+    private fun fillLook() {
+        val host = lookBox ?: return
+        host.removeAllViews()
+        swatchUpdaters.clear()
+        val preset = COMP_PRESETS[presetIdx]
+
+        val shown = fields.filter { it.id in preset.roles }
+        if (shown.isNotEmpty()) {
+            host.addView(ui.sectionLabel("COLORS"))
+            val g = ui.group()
+            for (f in shown) g.add(colorRow(f))
+            host.addView(g.card)
+        }
+
+        host.addView(ui.sectionLabel("FONT"))
+        val fg = ui.group()
+        fg.add(fontRow(true))
+        fg.add(fontRow(false))
+        host.addView(fg.card)
+    }
+
     // ------------------------------------------------------------------ rows
+
+    /** What this design calls a colour. */
+    private fun colorName(f: CField): String = COMP_PRESETS[presetIdx].labels[f.id] ?: f.label
 
     private fun colorRow(f: CField): View {
         fun shownColor(): Int = if (f.id == "bg") effectiveBg() else f.read(style)
-        val rv = ui.colorRow(f.label, shownColor()) { if (!rendering) pickColor(f) }
+        val rv = ui.colorRow(colorName(f), shownColor()) { if (!rendering) pickColor(f) }
         val upd = {
             ui.setRowColor(rv, shownColor())
-            if (f.id == "bg" && style.bgFromPhoto) rv.value?.text = "Photo colour"
+            if (f.id == "bg" && COMP_PRESETS[presetIdx].photoBg && style.bgFromPhoto) rv.value?.text = "Photo colour"
         }
         upd()
         swatchUpdaters.add(upd)
@@ -422,19 +573,26 @@ class CompilationActivity : Activity() {
         for (u in swatchUpdaters) u()
     }
 
-    private fun fontLabel(title: Boolean): String {
-        val k = if (title) style.titleFont else style.listFont
-        return when (k) {
+    /** The font the current design starts with. "design" = the lettering it was made with. */
+    private fun startFont(title: Boolean): String =
+        COMP_PRESETS[presetIdx].defaults.let { if (title) it.titleFont else it.listFont }
+
+    private fun fontName(key: String, title: Boolean): String {
+        val name = when (key) {
+            "design" -> "As designed"
             "sans" -> "Sans"
-            "serif" -> if (title) "Serif (default)" else "Serif"
+            "serif" -> "Serif"
             "mono" -> "Mono"
             "script" -> "Script"
             "cond" -> "Condensed"
-            "roboto" -> "Roboto (default)"
-            "custom" -> (if (title) style.titleFontName else style.listFontName).ifBlank { "My font" }
-            else -> k
+            "roboto" -> "Roboto"
+            "custom" -> return (if (title) style.titleFontName else style.listFontName).ifBlank { "My font" }
+            else -> key
         }
+        return if (key == startFont(title) && key != "design") "$name (default)" else name
     }
+
+    private fun fontLabel(title: Boolean): String = fontName(if (title) style.titleFont else style.listFont, title)
 
     private fun fontRow(title: Boolean): View {
         val rv = ui.row(Ic.FONT, 0xFFF5B342.toInt(), if (title) "Title font" else "List font", fontLabel(title)) {
@@ -590,9 +748,9 @@ class CompilationActivity : Activity() {
     /** The colour sheet: the free chooser (gradient pad, hue bar, hex box, quick colours) from ColorPicker.kt. */
     private fun pickColor(f: CField) {
         val current = if (f.id == "bg") effectiveBg() else f.read(style)
-        val sh = ui.sheet(f.label)
+        val sh = ui.sheet(colorName(f))
 
-        if (f.id == "bg") {
+        if (f.id == "bg" && COMP_PRESETS[presetIdx].photoBg) {
             val hasPhoto = photo != null
             sh.body.addView(ui.option(
                 "Use the colour of my photo",
@@ -631,11 +789,13 @@ class CompilationActivity : Activity() {
 
     private fun pickFont(title: Boolean) {
         val sh = ui.sheet(if (title) "Title font" else "List font")
-        val opts = if (title) listOf("serif" to "Serif (default)", "sans" to "Sans", "cond" to "Condensed", "mono" to "Mono", "script" to "Script")
-        else listOf("roboto" to "Roboto (default)", "cond" to "Condensed", "serif" to "Serif", "mono" to "Mono")
+        val keys = ArrayList<String>()
+        if (startFont(title) == "design") keys.add("design")
+        keys.addAll(if (title) listOf("serif", "sans", "cond", "mono", "script") else listOf("roboto", "cond", "serif", "mono"))
         val cur = if (title) style.titleFont else style.listFont
-        for ((k, n) in opts) {
-            sh.body.addView(ui.option(n, null, cur == k, faceOf(k)) {
+        for (k in keys) {
+            val sub = if (k == "design") "The lettering this design was made with" else null
+            sh.body.addView(ui.option(fontName(k, title), sub, cur == k, if (k == "design") null else faceOf(k)) {
                 style = if (title) style.copy(titleFont = k) else style.copy(listFont = k)
                 titleFontValue?.text = fontLabel(true)
                 listFontValue?.text = fontLabel(false)
@@ -843,18 +1003,61 @@ class CompilationActivity : Activity() {
     private fun previewSongs(): List<CompSong> {
         if (items.isEmpty()) {
             val names = listOf("Song one", "Song two", "Song three", "Song four", "Song five")
-            return names.mapIndexed { i, n -> CompSong(n, i * 215_000L) }
+            return names.mapIndexed { i, n -> CompSong(n, i * 215_000L, 215_000L) }
         }
         val out = ArrayList<CompSong>()
         var start = 0L
         for (s0 in items) {
-            out.add(CompSong(s0.title, start))
-            start += s0.audio.durationUs / 1000L
+            val length = s0.audio.durationUs / 1000L
+            out.add(CompSong(s0.title, start, length))
+            start += length
         }
         return out
     }
 
+    private fun scheduleThumbs() {
+        handler.removeCallbacks(thumbRun)
+        handler.postDelayed(thumbRun, 400)
+    }
+
+    /** Redraws the small pictures whose colours, texts, photo or songs have changed since they were last drawn. */
+    private fun refreshThumbs() {
+        if (designImages.size != COMP_PRESETS.size) return
+        class Job(val i: Int, val st: CompStyle, val key: String)
+        val ph = photo
+        val songs = previewSongs()
+        val stamp = "${System.identityHashCode(ph)} " + songs.joinToString("/") { "${it.title}:${it.lengthMs}" }
+        val jobs = ArrayList<Job>()
+        for ((i, p) in COMP_PRESETS.withIndex()) {
+            val st = if (i == presetIdx) style else styleFor(p)
+            val key = "$st $stamp"
+            if (thumbKeys[p.id] != key) jobs.add(Job(i, st, key))
+        }
+        if (jobs.isEmpty()) return
+        val gen = ++thumbGen
+        Thread {
+            for (job in jobs) {
+                if (gen != thumbGen) break
+                val p = COMP_PRESETS[job.i]
+                try {
+                    val h = THUMB_W * p.height / p.width
+                    val scene = p.create(ph, job.st, songs, THUMB_W, h)
+                    val bmp = Bitmap.createBitmap(THUMB_W, h, Bitmap.Config.ARGB_8888)
+                    scene.draw(Canvas(bmp), minOf(3, scene.songCount - 1).coerceAtLeast(0))
+                    runOnUiThread {
+                        if (gen == thumbGen) {
+                            thumbKeys[p.id] = job.key
+                            designImages[job.i].setImageBitmap(bmp)
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }.start()
+    }
+
     private fun refreshPreview() {
+        scheduleThumbs()
         val st = style
         val p = COMP_PRESETS[presetIdx]
         val ph = photo
