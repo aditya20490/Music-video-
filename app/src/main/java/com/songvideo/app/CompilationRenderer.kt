@@ -270,7 +270,9 @@ object CompilationRenderer {
 
             // 3. The picture (built once: photo, fade, title, list).
             onProgress("Preparing picture", vBase - 3)
-            val compSongs = songs.mapIndexed { i, s -> CompSong(s.title, startsUs[i] / 1000L) }
+            val compSongs = songs.mapIndexed { i, s ->
+                CompSong(s.title, startsUs[i] / 1000L, (startsUs[i + 1] - startsUs[i]) / 1000L)
+            }
             val scene = preset.create(photo, style, compSongs, vw, vh)
 
             // 4. Muxer + the audio track (compressed samples, one song after the other).
