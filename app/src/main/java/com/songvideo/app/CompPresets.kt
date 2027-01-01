@@ -39,8 +39,8 @@ data class CompStyle(
     val listFontName: String = ""
 )
 
-/** One song in the finished video: the name shown in the list and the moment it starts (milliseconds). */
-class CompSong(val title: String, val startMs: Long)
+/** One song in the finished video: the name shown in the list, the moment it starts and how long it is (milliseconds). */
+class CompSong(val title: String, val startMs: Long, val lengthMs: Long = 0L)
 
 /**
  * A compilation picture. The video changes only when the next song starts (the speaker icon jumps to the
@@ -56,6 +56,8 @@ interface CompScene {
 
 /**
  * roles   which colour rows the user sees (ids: bg, title, big, rule, head, time, name, line, icon)
+ * labels  what those rows are called for this design (rows without an entry keep the general name)
+ * photoBg offer "Use the colour of my photo" for the background colour
  * width/height  video size (16:9, even numbers). The renderer steps down by itself if the phone's chip says no.
  * fps     frames per second (30). Lower fps are tried automatically if the chip cannot do it.
  * create  (photo, style, songs, width, height) -> the picture. Must never use anything but its arguments.
@@ -68,6 +70,8 @@ class CompPresetDef(
     val width: Int = 3840,
     val height: Int = 2160,
     val fps: Int = 30,
+    val labels: Map<String, String> = emptyMap(),
+    val photoBg: Boolean = true,
     val create: (Bitmap?, CompStyle, List<CompSong>, Int, Int) -> CompScene
 )
 
@@ -91,5 +95,89 @@ val COMP_PRESETS = listOf(
             header = "AUDIO JUKEBOX"
         ),
         roles = setOf("bg", "title", "big", "rule", "head", "time", "name", "line", "icon")
-    ) { photo, st, songs, w, h -> JukeboxScene(photo, st, songs, w, h) }
+    ) { photo, st, songs, w, h -> JukeboxScene(photo, st, songs, w, h) },
+
+    CompPresetDef(
+        "picturedisc", "Picture disc",
+        CompStyle(
+            bg = 0xFFB9C4CC.toInt(), bgFromPhoto = false,
+            title = 0xFFF3EFE4.toInt(), big = 0xFFF3EFE4.toInt(), rule = 0xFFFFA45C.toInt(), head = 0xFFA9BCE0.toInt(),
+            time = 0xFF9FB2D8.toInt(), name = 0xFFEEF2FA.toInt(), line = 0xFF1E3561.toInt(), icon = 0xFFFF7A1A.toInt(),
+            line1 = "Evergreen", line2 = "hits of", line3 = "KK", header = "Long playing record",
+            titleFont = "design", listFont = "design"
+        ),
+        roles = setOf("bg", "line", "title", "big", "head", "rule", "name", "time", "icon"),
+        labels = mapOf(
+            "bg" to "Turntable colour", "line" to "Sleeve card colour", "head" to "Small line colour",
+            "rule" to "Side A and B colour", "icon" to "Marker colour", "header" to "Small line on the sleeve"
+        )
+    ) { photo, st, songs, w, h -> PictureDiscScene(photo, st, songs, w, h) },
+
+    CompPresetDef(
+        "departures", "Departures",
+        CompStyle(
+            bg = 0xFF1B5A55.toInt(), bgFromPhoto = false,
+            title = 0xFF141414.toInt(), big = 0xFF141414.toInt(), rule = 0xFF9BA7B0.toInt(), head = 0xFFF4F6F7.toInt(),
+            time = 0xFFF1F1EA.toInt(), name = 0xFFF1F1EA.toInt(), line = 0xFFF7C71D.toInt(), icon = 0xFFFFB21E.toInt(),
+            line1 = "Evergreen", line2 = "hits of", line3 = "KK", header = "Departures",
+            titleFont = "design", listFont = "design"
+        ),
+        roles = setOf("bg", "line", "title", "big", "head", "rule", "name", "time", "icon"),
+        labels = mapOf(
+            "bg" to "Tile wall colour", "line" to "Station board colour", "head" to "Header colour",
+            "rule" to "Column headings", "name" to "Song letters", "time" to "Time letters", "icon" to "Now playing colour",
+            "header" to "Board heading"
+        )
+    ) { photo, st, songs, w, h -> DeparturesScene(photo, st, songs, w, h) },
+
+    CompPresetDef(
+        "truckart", "Horn OK Please",
+        CompStyle(
+            bg = 0xFF35508F.toInt(), bgFromPhoto = false,
+            title = 0xFFFFF3D2.toInt(), big = 0xFFFFC61A.toInt(), rule = 0xFFD32F2F.toInt(), head = 0xFFD32F2F.toInt(),
+            time = 0xFFC0261F.toInt(), name = 0xFF1C1712.toInt(), line = 0xFF12806A.toInt(), icon = 0xFFD32F2F.toInt(),
+            line1 = "Evergreen", line2 = "hits of", line3 = "KK", header = "Horn OK Please",
+            titleFont = "design", listFont = "design"
+        ),
+        roles = setOf("bg", "line", "big", "title", "head", "name", "time", "icon"),
+        labels = mapOf(
+            "bg" to "Sky colour", "line" to "Truck paint colour", "big" to "Big title colour", "title" to "Small title colour",
+            "head" to "Bottom lettering colour", "name" to "Song names", "icon" to "Now playing ribbon",
+            "header" to "Lettering at the bottom"
+        ),
+        photoBg = false
+    ) { photo, st, songs, w, h -> TruckArtScene(photo, st, songs, w, h) },
+
+    CompPresetDef(
+        "receipt", "The song shop",
+        CompStyle(
+            bg = 0xFF22493D.toInt(), bgFromPhoto = false,
+            title = 0xFF1D1B19.toInt(), big = 0xFF1D1B19.toInt(), rule = 0xFF1E4DB7.toInt(), head = 0xFFFF9DB8.toInt(),
+            time = 0xFF1D1B19.toInt(), name = 0xFF1D1B19.toInt(), line = 0xFFF4F2EC.toInt(), icon = 0xFFFFE75A.toInt(),
+            line1 = "Evergreen", line2 = "hits of", line3 = "KK", header = "The song shop",
+            titleFont = "design", listFont = "design"
+        ),
+        roles = setOf("bg", "line", "name", "icon", "rule", "head"),
+        labels = mapOf(
+            "bg" to "Counter colour", "line" to "Paper colour", "name" to "Printing colour", "icon" to "Highlighter colour",
+            "rule" to "Pen colour", "head" to "Sticky note colour", "header" to "Shop name"
+        )
+    ) { photo, st, songs, w, h -> ReceiptScene(photo, st, songs, w, h) },
+
+    CompPresetDef(
+        "contactsheet", "Contact sheet",
+        CompStyle(
+            bg = 0xFFBE9262.toInt(), bgFromPhoto = false,
+            title = 0xFF1D1B19.toInt(), big = 0xFF1D1B19.toInt(), rule = 0xFFD8271C.toInt(), head = 0xFFF2A83B.toInt(),
+            time = 0xFF2B2722.toInt(), name = 0xFF2B2722.toInt(), line = 0xFFF5F3EE.toInt(), icon = 0xFFD8271C.toInt(),
+            line1 = "Evergreen", line2 = "hits of", line3 = "KK", header = "The evening session",
+            titleFont = "design", listFont = "design"
+        ),
+        roles = setOf("bg", "line", "title", "big", "head", "name", "time", "icon"),
+        labels = mapOf(
+            "bg" to "Desk colour", "line" to "Paper colour", "title" to "Small title ink", "big" to "Big title ink",
+            "head" to "Film edge print", "name" to "Typed song names", "time" to "Typed times", "icon" to "Marker colour",
+            "header" to "Printed on the film edge"
+        )
+    ) { photo, st, songs, w, h -> ContactSheetScene(photo, st, songs, w, h) }
 )
